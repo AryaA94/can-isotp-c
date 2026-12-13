@@ -29,6 +29,7 @@ import isotp.tools
 
 ROOT = Path(__file__).resolve().parent.parent
 C_ID, PY_ID = 0x7E0, 0x7E8  # libcan transmits on C_ID; the Python side transmits on PY_ID
+C_ADDR, PY_ADDR, AE = 0x55, 0xF1, 0x99  # extended addressing: each node's address; mixed: the extension
 RX_CAP = 20000  # receive buffer on both sides; above 4095 bytes the first frame uses the 32-bit length escape
 
 
@@ -71,10 +72,35 @@ class Peer:
         self.p.wait(timeout=10)
 
 
+class Mode:
+    """One addressing set-up: python-can-isotp's Address and the matching libcan INIT arguments."""
+
+    def __init__(self, name, py_addr, c_mode, c_tx_addr, c_rx_addr, py_tx_addr):
+        self.name, self.py_addr = name, py_addr
+        self.ext = py_addr.is_tx_29bits()
+        self.py_tx_id, self.c_tx_id = py_addr.get_tx_arbitration_id(), py_addr.get_rx_arbitration_id()
+        self.a = 0 if c_mode == 0 else 1  # address bytes in front of the ISO-TP header
+        self.c_byte, self.py_byte = c_tx_addr, py_tx_addr  # byte 0 each side must send
+        self.c_args = f"{c_mode} {c_tx_addr:X} {c_rx_addr:X} {int(self.ext)}"
+
+
+AM = isotp.AddressingMode
+MODES = [
+    Mode("normal_11", isotp.Address(AM.Normal_11bits, txid=PY_ID, rxid=C_ID), 0, 0, 0, None),
+    # extended: Python is node PY_ADDR talking to C_ADDR; libcan writes PY_ADDR, accepts C_ADDR
+    Mode("extended_11", isotp.Address(AM.Extended_11bits, txid=PY_ID, rxid=C_ID, target_address=C_ADDR,
+                                      source_address=PY_ADDR), 1, PY_ADDR, C_ADDR, C_ADDR),
+    Mode("extended_29", isotp.Address(AM.Extended_29bits, txid=0x18DA55F1, rxid=0x18DAF155,
+                                      target_address=C_ADDR, source_address=PY_ADDR), 1, PY_ADDR, C_ADDR, C_ADDR),
+    Mode("mixed_11", isotp.Address(AM.Mixed_11bits, txid=PY_ID, rxid=C_ID, address_extension=AE), 2, AE, AE, AE),
+    Mode("mixed_29", isotp.Address(AM.Mixed_29bits, source_address=PY_ADDR, target_address=C_ADDR,
+                                   address_extension=AE), 2, AE, AE, AE),
+]
+
+
 class PyNode:
-    def __init__(self, params):
+    def __init__(self, params, addr):
         self.inbox, self.out, self.errors = [], [], []
-        addr = isotp.Address(isotp.AddressingMode.Normal_11bits, txid=PY_ID, rxid=C_ID)
         self.layer = isotp.TransportLayerLogic(rxfn=self._rx, txfn=self.out.append, address=addr,
                                                error_handler=self.errors.append, params=params)
 
@@ -99,19 +125,20 @@ def spacing_ms(stmin):
     return stmin if stmin <= 0x7F else 1
 
 
-def run(peer, direction, data, bs, stmin, pad, dl=8, max_ticks=40000):
+def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], max_ticks=40000):
     """Returns (frames_from_sender, error_text or None). frames_from_sender = list of (t, kind, bytes)."""
     CLOCK.now_ms = 0
     hexdata = data.hex().upper()
     if direction == "c_to_py":
         # libcan sends; the Python side receives and advertises (bs, stmin)
-        assert peer.cmd(f"INIT {C_ID:X} {PY_ID:X} 0 0 {int(pad)} {RX_CAP} {dl}") == "OK"
-        py = PyNode(py_params(bs, stmin, pad, dl))
+        assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} 0 0 {int(pad)} {RX_CAP} {dl} {mode.c_args}") == "OK"
+        py = PyNode(py_params(bs, stmin, pad, dl), mode.py_addr)
         assert peer.cmd(f"SEND {hexdata}") == "OK"
     else:
         # Python sends; libcan receives and advertises (bs, stmin)
-        assert peer.cmd(f"INIT {C_ID:X} {PY_ID:X} {bs} {stmin} {int(pad)} {RX_CAP} {dl}") == "OK"
-        py = PyNode(py_params(0, 0, pad, dl))
+        assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} {bs} {stmin} {int(pad)} {RX_CAP} {dl} "
+                        f"{mode.c_args}") == "OK"
+        py = PyNode(py_params(0, 0, pad, dl), mode.py_addr)
         py.layer.send(bytearray(data))
     to_c, to_py, timeline, received = [], [], [], None
     quiet = 0
@@ -133,7 +160,7 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, max_ticks=40000):
             h = "" if h == "-" else h
             raw = bytes.fromhex(h)
             to_py.append(isotp.CanMessage(arbitration_id=int(fid, 16), data=bytearray(raw), dlc=len(raw),
-                                          is_fd=fd_flag == "1"))
+                                          is_fd=fd_flag == "1", extended_id=mode.ext))
             timeline.append((t, "C", raw, fd_flag == "1"))
         py.layer.process()
         for m in py.out:
@@ -160,6 +187,20 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, max_ticks=40000):
     if received != data:
         return timeline, f"message differs (got {len(received)} bytes, expected {len(data)})"
     return timeline, None
+
+
+def strip_address(timeline, mode):
+    """Check that every frame starts with its sender's address byte (extended / mixed), then drop that
+    byte, so the rest of the checks see plain ISO-TP frames. Returns (timeline, error or None)."""
+    if mode.a == 0:
+        return timeline, None
+    out = []
+    for t, who, raw, fd in timeline:
+        want = mode.c_byte if who == "C" else mode.py_byte
+        if not raw or raw[0] != want:
+            return timeline, f"{who} frame at t={t} starts {raw[:1].hex()}, expected address byte {want:02x}"
+        out.append((t, who, raw[1:], fd))
+    return out, None
 
 
 def sender_frames(timeline, who):
@@ -200,25 +241,38 @@ def main():
     long_lengths = [4096, 4097, 6000] if not args.quick else [4096]  # 32-bit length escape
     if args.quick:
         lengths = [1, 7, 8, 20, 100, 4095] + lengths[-4:]
-    combos = [(n, bs, stmin, pad, 8) for n, bs, stmin, pad in
+    normal = MODES[0]
+    combos = [(n, bs, stmin, pad, 8, normal) for n, bs, stmin, pad in
               itertools.product(lengths + long_lengths, [0, 1, 3, 8], [0, 3, 0xF1], [False, True])]
     # CAN FD: every frame size, the lengths where the frame layout changes, both padding settings
     for dl in (12, 16, 20, 24, 32, 48, 64):
         edges = [dl - 3, dl - 2, dl - 1, dl, dl + 1, 2 * dl - 3, 2 * dl - 2, 2 * dl - 1, 2 * dl]
         fd_lengths = sorted(set(lengths[:: 2 if args.quick else 1] + edges + long_lengths))
-        combos += [(n, bs, stmin, pad, dl) for n, bs, stmin, pad in
+        combos += [(n, bs, stmin, pad, dl, normal) for n, bs, stmin, pad in
                    itertools.product(fd_lengths, [0, 3], [0, 0xF1], [False, True])]
+    # extended and mixed addressing: one byte less per frame, so the layout edges move by one
+    for mode in MODES[1:]:
+        for dl in (8, 12, 64):
+            ff = dl - 3  # first-frame payload with an address byte (12-bit length)
+            sf_max = 6 if dl == 8 else dl - 3
+            edges = [1, 5, 6, 7, sf_max, sf_max + 1, ff + (dl - 2), ff + (dl - 2) + 1, 300, 4095, 4096]
+            if not args.quick:
+                edges += [rng.randint(8, 4095), 4097]
+            combos += [(n, bs, stmin, pad, dl, mode) for n, bs, stmin, pad in
+                       itertools.product(sorted(set(edges)), [0, 3], [0, 0xF1], [False, True])]
 
     peer = Peer(args.peer)
     bad, frames_compared, runs = [], 0, 0
     try:
-        for n, bs, stmin, pad, dl in combos:
+        for n, bs, stmin, pad, dl, mode in combos:
             data = bytes(rng.getrandbits(8) for _ in range(n))
-            tag = f"len={n} bs={bs} stmin={stmin:#x} pad={int(pad)} dl={dl}"
+            tag = f"{mode.name} len={n} bs={bs} stmin={stmin:#x} pad={int(pad)} dl={dl}"
             res = {}
             for direction in ("c_to_py", "py_to_c"):
                 runs += 1
-                timeline, err = run(peer, direction, data, bs, stmin, pad, dl)
+                timeline, err = run(peer, direction, data, bs, stmin, pad, dl, mode)
+                if err is None:
+                    timeline, err = strip_address(timeline, mode)
                 if err is None:
                     sender = "C" if direction == "c_to_py" else "P"
                     err = check_flow_rules(timeline, sender, bs, stmin, direction)
