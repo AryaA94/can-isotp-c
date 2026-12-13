@@ -77,9 +77,10 @@ static void check_state(const isotp_link_t *l)
 
 static const uint8_t legal_dl[8] = {8, 12, 16, 20, 24, 32, 48, 64};
 
-static unsigned sf_cap(unsigned dl)
+/* a = address bytes in front of the ISO-TP header (1 with extended or mixed addressing) */
+static unsigned sf_cap(unsigned dl, unsigned a)
 {
-    return dl == 8U ? 7U : dl - 2U;
+    return dl == 8U ? 7U - a : dl - 2U - a;
 }
 
 static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
@@ -93,32 +94,37 @@ static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
     if (l->cfg.pad_enabled) {
         CHECK(dl == 8U ? f->dlc == 8U : f->dlc >= 8U);
     }
-    const unsigned type = (unsigned)(f->data[0] >> 4);
+    const unsigned a = l->cfg.addressing == ISOTP_ADDR_NORMAL ? 0U : 1U;
+    if (a == 1U) {
+        CHECK(f->dlc >= 2U && f->data[0] == l->cfg.tx_addr); /* every frame carries our address byte */
+    }
+    const uint8_t *d    = &f->data[a];
+    const unsigned n_in = f->dlc - a; /* ISO-TP bytes after the address byte */
+    const unsigned type = (unsigned)(d[0] >> 4);
     switch (type) {
-    case 0: { /* single frame: classic header up to 7 bytes, escape header (CAN FD only) above */
-        const unsigned n = f->data[0] & 0xFU;
+    case 0: { /* single frame: classic header up to 7 (6) bytes, escape header (CAN FD only) above */
+        const unsigned n = d[0] & 0xFU;
         if (n != 0U) {
-            CHECK(n <= 7U && f->dlc >= 1U + n);
+            CHECK(n <= 7U - a && n_in >= 1U + n);
         } else {
-            CHECK(dl > 8U && f->data[1] >= 8U && f->data[1] <= sf_cap(dl) && f->dlc >= 2U + f->data[1]);
+            CHECK(dl > 8U && d[1] >= 8U - a && d[1] <= sf_cap(dl, a) && n_in >= 2U + d[1]);
         }
         break;
     }
     case 1: { /* first frame: fills the frame, and the message would not have fitted a single frame */
-        unsigned n = (unsigned)(((f->data[0] & 0xFU) << 8) | f->data[1]);
+        unsigned n = (unsigned)(((d[0] & 0xFU) << 8) | d[1]);
         if (n == 0U) { /* 32-bit length escape: only for lengths above 4095 */
-            n = ((unsigned)f->data[2] << 24) | ((unsigned)f->data[3] << 16) | ((unsigned)f->data[4] << 8) |
-                f->data[5];
+            n = ((unsigned)d[2] << 24) | ((unsigned)d[3] << 16) | ((unsigned)d[4] << 8) | d[5];
             CHECK(n > 4095U && n == l->tx_len);
         }
-        CHECK(n > sf_cap(dl) && n <= FUZZ_MAX && f->dlc == dl);
+        CHECK(n > sf_cap(dl, a) && n <= FUZZ_MAX && f->dlc == dl);
         break;
     }
     case 2: /* consecutive frame: at least one data byte */
-        CHECK(f->dlc >= 2U);
+        CHECK(n_in >= 2U);
         break;
     case 3: /* flow control: status 0..2 */
-        CHECK((f->data[0] & 0xFU) <= 2U && f->dlc >= 3U);
+        CHECK((d[0] & 0xFU) <= 2U && n_in >= 3U);
         break;
     default:
         abort();
@@ -135,6 +141,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.extended        = (flags & 1U) != 0U;
     cfg.tx_dl           = legal_dl[(flags >> 2) & 7U];
     cfg.pad_enabled     = (flags & 2U) != 0U;
+    const unsigned mode = (flags >> 5) & 3U; /* 0 normal, 1 extended, 2 mixed, 3 normal */
+    cfg.addressing      = mode == 1U ? ISOTP_ADDR_EXTENDED : mode == 2U ? ISOTP_ADDR_MIXED : ISOTP_ADDR_NORMAL;
+    cfg.tx_addr         = mode == 1U ? 0xF1U : 0x99U;
+    cfg.rx_addr         = mode == 1U ? 0x55U : 0x99U;
     cfg.tx_id           = cfg.extended ? 0x18DA00F1U : 0x7E8U;
     cfg.rx_id           = cfg.extended ? 0x18DAF100U : 0x7E0U;
     cfg.block_size      = rd8(&r);
@@ -184,6 +194,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             for (unsigned k = 0; k < CAN_FD_MAX_DLC; k++) {
                 f.data[k] = rd8(&r);
+            }
+            if (link.cfg.addressing != ISOTP_ADDR_NORMAL && (sel & 8U) == 0U) {
+                f.data[0] = link.cfg.rx_addr; /* mostly addressed to us */
             }
             const can_frame_t before = f;
             (void)isotp_on_frame(&link, &f, now);

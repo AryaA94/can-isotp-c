@@ -83,6 +83,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     isotp_config_t *rxcfg = from == 0U ? &cb : &ca;
     rxcfg->block_size     = bs;
     rxcfg->stmin          = smin_tab[smin_sel];
+    /* addressing from the top bits of data[5]: 1 extended, 2 mixed, else normal */
+    const unsigned mode = (unsigned)(data[5] >> 6);
+    if (mode == 1U) {
+        ca.addressing = cb.addressing = ISOTP_ADDR_EXTENDED;
+        ca.tx_addr = 0x55U; ca.rx_addr = 0xF1U;
+        cb.tx_addr = 0xF1U; cb.rx_addr = 0x55U;
+    } else if (mode == 2U) {
+        ca.addressing = cb.addressing = ISOTP_ADDR_MIXED;
+        ca.tx_addr = ca.rx_addr = cb.tx_addr = cb.rx_addr = 0x99U;
+    }
     ca.n_bs_ms = cb.n_bs_ms = 300U; /* short, so lost frames end quickly */
     ca.n_cr_ms = cb.n_cr_ms = 300U;
 
@@ -96,7 +106,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     CHECK(isotp_send(&bus.node[from], msg, len, 0) == ISOTP_OK);
 
     /* Bound: a fault can turn the advertised STmin into anything up to 127 ms (a flipped FC byte), so the
-     * worst case is every CF of the longest message (5000 bytes / 7 per CF = 715 CFs) at 127 ms, about 91 s,
+     * worst case is every CF of the longest message (5000 bytes / 6 per CF with an address byte = 834 CFs)
+     * at 127 ms, about 106 s,
      * plus 300 ms timers. 150 s leaves margin; a livelock would still never go quiet. */
 #define QUIET_BOUND_MS 150000U
     const uint32_t used = sim_run_until_quiet(&bus, QUIET_BOUND_MS);
