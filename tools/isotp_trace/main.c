@@ -30,12 +30,14 @@ static uint8_t       pattern300[300];
 
 static int usage(void)
 {
-    fputs("usage: isotp_trace [--request HEX] [--bs N] [--stmin N] [--pad] [--json]\n"
+    fputs("usage: isotp_trace [--request HEX] [--bs N] [--stmin N] [--pad] [--dl N] [--json]\n"
           "  --request HEX  UDS request bytes (default 22F190); DIDs: F190 VIN, F186 session,\n"
           "                 F18C serial, 1234 (300 bytes of test pattern)\n"
           "  --bs N         block size the tester advertises, 0..255 (default 0)\n"
           "  --stmin N      STmin byte the tester advertises, 0..127 ms or 241..249 (default 0)\n"
           "  --pad          pad every frame to 8 bytes with 0xCC\n"
+          "  --dl N         frame size for both nodes: 8 = classic CAN (default), or the CAN FD sizes\n"
+          "                 12 16 20 24 32 48 64\n"
           "  --json         machine-readable output\n",
           stderr);
     return 2;
@@ -114,8 +116,13 @@ static void annotate(const can_frame_t *f, char *kind, size_t kn, char *note, si
     switch (type) {
     case 0:
         (void)snprintf(kind, kn, "SF");
-        (void)snprintf(note, nn, "single frame, %u data bytes", f->data[0] & 0xFU);
-        payload = &f->data[1];
+        if ((f->data[0] & 0xFU) == 0U) { /* CAN FD escape: the length is in the second byte */
+            (void)snprintf(note, nn, "single frame (CAN FD), %u data bytes", f->data[1]);
+            payload = &f->data[2];
+        } else {
+            (void)snprintf(note, nn, "single frame, %u data bytes", f->data[0] & 0xFU);
+            payload = &f->data[1];
+        }
         break;
     case 1:
         (void)snprintf(kind, kn, "FF");
@@ -163,7 +170,7 @@ static void hex_string(const uint8_t *d, size_t n, char *out, size_t cap, const 
 int main(int argc, char **argv)
 {
     const char   *req_hex = "22F190";
-    unsigned long bs = 0, stmin = 0;
+    unsigned long bs = 0, stmin = 0, dl = ISOTP_DL_CLASSIC;
     bool          pad = false, json = false;
     for (int argi = 1; argi < argc; argi++) {
         const char *a = argv[argi];
@@ -174,6 +181,8 @@ int main(int argc, char **argv)
             if (parse_uint(argv[++argi], 255U, &bs) != 0) return usage();
         } else if (strcmp(a, "--stmin") == 0 && has_val) {
             if (parse_uint(argv[++argi], 255U, &stmin) != 0) return usage();
+        } else if (strcmp(a, "--dl") == 0 && has_val) {
+            if (parse_uint(argv[++argi], CAN_FD_MAX_DLC, &dl) != 0) return usage();
         } else if (strcmp(a, "--pad") == 0) {
             pad = true;
         } else if (strcmp(a, "--json") == 0) {
@@ -204,9 +213,10 @@ int main(int argc, char **argv)
     tester.block_size = (uint8_t)bs;
     tester.stmin      = (uint8_t)stmin;
     tester.pad_enabled = server.pad_enabled = pad;
+    tester.tx_dl = server.tx_dl = (uint8_t)dl;
     if (sim_init(&bus, &tester, tester_rx, sizeof tester_rx, &server, ecu_link_rx,
                  sizeof ecu_link_rx) != ISOTP_OK) {
-        fputs("isotp_trace: invalid flow-control values (STmin must be 0..127 or 241..249)\n", stderr);
+        fputs("isotp_trace: invalid settings (STmin must be 0..127 or 241..249; --dl must be 8, 12, 16, 20, 24, 32, 48 or 64)\n", stderr);
         return 2;
     }
 
@@ -240,7 +250,7 @@ int main(int argc, char **argv)
                hexbuf, reply_len, reply[0] == 0x62U ? "true" : "false", (unsigned)bus.now);
         for (unsigned i = 0; i < bus.n_trace; i++) {
             const sim_trace_t *tr = &bus.trace[i];
-            char kind[8], note[160], h[40];
+            char kind[8], note[160], h[3U * CAN_FD_MAX_DLC + 1U];
             annotate(&tr->frame, kind, sizeof kind, note, sizeof note);
             hex_string(tr->frame.data, tr->frame.dlc, h, sizeof h, "");
             printf("%s{\"t_ms\":%u,\"from\":\"%s\",\"id\":%u,\"dlc\":%u,\"data\":\"%s\",\"kind\":\"%s\",\"note\":\"%s\"}",
@@ -256,7 +266,7 @@ int main(int argc, char **argv)
     printf("%6s  %-6s %-4s %-3s %-23s %s\n", "t(ms)", "from", "id", "dlc", "data", "meaning");
     for (unsigned i = 0; i < bus.n_trace; i++) {
         const sim_trace_t *tr = &bus.trace[i];
-        char kind[8], note[160], h[40];
+        char kind[8], note[160], h[3U * CAN_FD_MAX_DLC + 1U];
         annotate(&tr->frame, kind, sizeof kind, note, sizeof note);
         hex_string(tr->frame.data, tr->frame.dlc, h, sizeof h, " ");
         printf("%6u  %-6s %03X  %-3u %-23s %s: %s\n", (unsigned)tr->t_ms,

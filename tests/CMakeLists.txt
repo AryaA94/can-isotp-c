@@ -50,6 +50,16 @@ if(CAN_BUILD_TOOLS)
   add_test(NAME isotp_trace_json COMMAND isotp_trace --request 22F186 --json)
   set_tests_properties(isotp_trace_json PROPERTIES PASS_REGULAR_EXPRESSION
     "\"response\":\"62F18601\",\"response_len\":4,\"positive\":true")
+  # CAN FD, 64-byte frames: the 20-byte VIN reply fits one frame (2 frames: request + reply, escape header);
+  # the 303-byte reply is an FF holding 62 bytes + 4 CFs of 63 (62 + 4*63 = 314 >= 303), 7 frames in all.
+  add_test(NAME isotp_trace_fd_single_frame COMMAND isotp_trace --dl 64)
+  set_tests_properties(isotp_trace_fd_single_frame PROPERTIES PASS_REGULAR_EXPRESSION
+    "single frame \\(CAN FD\\), 20 data bytes.*frames on the bus: 2;")
+  add_test(NAME isotp_trace_fd_multi_frame COMMAND isotp_trace --request 221234 --dl 64)
+  set_tests_properties(isotp_trace_fd_multi_frame PROPERTIES PASS_REGULAR_EXPRESSION
+    "first frame, message length 303.*sequence number 4.*frames on the bus: 7;")
+  add_test(NAME isotp_trace_rejects_illegal_frame_size COMMAND isotp_trace --dl 10)
+  set_tests_properties(isotp_trace_rejects_illegal_frame_size PROPERTIES WILL_FAIL TRUE)
   add_test(NAME isotp_trace_rejects_half_a_byte COMMAND isotp_trace --request 22F)
   set_tests_properties(isotp_trace_rejects_half_a_byte PROPERTIES WILL_FAIL TRUE)
   add_test(NAME isotp_trace_rejects_reserved_stmin COMMAND isotp_trace --stmin 200)

@@ -224,11 +224,13 @@ with tab_isotp:
         bs = st.number_input("Block size the tester advertises (0 = no limit)", 0, 255, 0)
         stmin_kind = st.radio("STmin the tester advertises", ["0 ms", "5 ms", "100 us (0xF1)"], horizontal=True)
         pad = st.checkbox("Pad every frame to 8 bytes (0xCC)")
+        dl = st.select_slider("Frame size (bytes): 8 = classic CAN, larger = CAN FD", [8, 12, 16, 20, 24, 32, 48, 64], 8)
     request_hex = (custom.strip() or UDS_PRESETS[preset]).replace(" ", "")
     stmin = {"0 ms": 0, "5 ms": 5, "100 us (0xF1)": 0xF1}[stmin_kind]
     args = [ISOTP_TRACE, "--request", request_hex, "--bs", int(bs), "--stmin", stmin, "--json"]
     if pad:
         args.append("--pad")
+    args += ["--dl", dl]
     r = run(args)
     with c2:
         if r.returncode != 0:
@@ -242,7 +244,7 @@ with tab_isotp:
             df = pd.DataFrame(res["frames"]).rename(columns={"t_ms": "t (ms)"})
             df["id"] = df["id"].map(lambda v: f"0x{v:03X}")
             st.dataframe(df[["t (ms)", "from", "id", "dlc", "data", "kind", "note"]], width='stretch', height=360)
-    st.markdown("**Frame kinds.** `SF` single frame (<= 7 data bytes), `FF` first frame (announces the total "
+    st.markdown("**Frame kinds.** `SF` single frame (<= 7 data bytes; with CAN FD frames, longer ones use a 2-byte header), `FF` first frame (announces the total "
                 "length), `CF` consecutive frame (numbered 1..15 then wraps to 0), `FC` flow control from the "
                 "receiver: block size and the minimum gap (STmin) between consecutive frames.")
     st.divider()
@@ -261,12 +263,12 @@ with tab_about:
 frames, a DBC-subset parser, a SocketCAN log reader, and tests against `cantools`.
 
 **Limitations (see the README for the full list).**
-- Classic CAN only (dlc ≤ 8). CAN FD frames in logs are skipped.
+- Signals, DBC and log files: classic CAN only (dlc ≤ 8). CAN FD frames in logs are skipped.
 - DBC subset: only `BO_` and `SG_` lines; no multiplexing, value tables, attributes or float signals.
 - All data is synthetic or hand-written. Nothing was recorded from a real vehicle or bus.
 - Follows common embedded C practices. MISRA C compliance is not claimed.
-- ISO-TP: classic CAN, normal addressing, 11-bit or 29-bit ids, messages up to 4095 bytes. No CAN FD, no
-  extended or mixed addressing, no N_As/N_Ar timers. STmin of 100-900 us is rounded up to 1 ms.
+- ISO-TP: classic CAN and CAN FD frames (up to 64 bytes), normal addressing, 11-bit or 29-bit ids, messages
+  up to 4095 bytes. No bit-rate-switch flag, no extended or mixed addressing, no N_As/N_Ar timers. STmin of 100-900 us is rounded up to 1 ms.
 - The UDS server is a simulation answering service 0x22 only. It is not a diagnostic stack and was not
   tested against a real ECU or a commercial tool.
 """)

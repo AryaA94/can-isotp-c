@@ -107,7 +107,8 @@ static void bus_tick(isotp_link_t *a, isotp_link_t *b, uint32_t t)
     }
 }
 
-static void test_isotp(void)
+/* One 100-byte message from link A to link B, A sending frames of dl_a bytes, B frames of dl_b. */
+static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b)
 {
     isotp_config_t ca, cb;
     isotp_link_t   a, b;
@@ -115,7 +116,11 @@ static void test_isotp(void)
     (void)isotp_config_default(&cb, 0x7E8U, 0x7E0U);
     cb.block_size = 4U; /* receiver asks for a flow-control frame every 4 frames */
     cb.stmin = 1U;
+    ca.tx_dl = dl_a;
+    cb.tx_dl = dl_b;
 
+    plat_puts(what);
+    plat_puts(":\n");
     check("isotp init", isotp_init(&a, &ca, rx_a, sizeof rx_a) == ISOTP_OK &&
                             isotp_init(&b, &cb, rx_b, sizeof rx_b) == ISOTP_OK);
 
@@ -137,6 +142,13 @@ static void test_isotp(void)
     plat_puts("  transfer took ");
     put_u32(t);
     plat_puts(" ms of simulated time\n");
+}
+
+static void test_isotp(void)
+{
+    isotp_roundtrip("isotp, classic CAN frames (8 bytes)", 8U, 8U);
+    isotp_roundtrip("isotp, CAN FD frames (64 bytes)", 64U, 64U);
+    isotp_roundtrip("isotp, CAN FD sender (24 bytes), classic receiver", 24U, 8U);
 }
 
 /* ---- 3. UDS ------------------------------------------------------------------------- */
