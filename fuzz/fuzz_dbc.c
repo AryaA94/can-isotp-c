@@ -24,6 +24,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             memset(&f, 0xA5, sizeof f);
             f.id       = m->id;
             f.extended = m->extended;
+            f.fd       = false; /* every field set: the 0xA5 fill above is there to expose any that is not */
             f.dlc      = m->dlc;
             for (size_t k = 0; k < m->n_signals; k++) {
                 const dbc_signal_t *s = &m->signals[k];
