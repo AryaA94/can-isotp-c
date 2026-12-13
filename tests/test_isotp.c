@@ -1017,6 +1017,7 @@ static void test_fd_received_single_frame_rules(void)
     f    = mkfd(64, d);
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
     d[1] = 0; /* length zero */
+    f    = mkfd(64, d);
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
     d[1] = 5; /* escape in a frame of 8 or less is not allowed */
     f    = mkfd(8, d);
