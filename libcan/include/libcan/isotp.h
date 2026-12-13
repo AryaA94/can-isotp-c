@@ -3,12 +3,12 @@
  * @brief ISO-TP (ISO 15765-2 style) transport for classic CAN and CAN FD: single-frame and
  *        multi-frame segmentation / reassembly with flow control.
  *
- * Scope: normal addressing (one CAN id per direction), messages of 1 to 2^32 - 1 bytes (lengths
- * above 4095 use the 32-bit length escape in the first frame), classic CAN frames (8 bytes) and
- * CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this link sends (8 = classic,
- * the default); received frames of either kind are always accepted. The receive buffer the
- * caller provides limits what can be received. Not implemented: extended or mixed addressing, the CAN FD
- * bit-rate-switch flag, and the N_As / N_Ar bus-level confirmation timers. Written from public
+ * Scope: normal, extended and mixed addressing (see isotp_addressing_t), messages of 1 to
+ * 2^32 - 1 bytes (lengths above 4095 use the 32-bit length escape in the first frame), classic
+ * CAN frames (8 bytes) and CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this
+ * link sends (8 = classic, the default); received frames of either kind are always accepted. The
+ * receive buffer the caller provides limits what can be received. Not implemented: the CAN FD
+ * bit-rate-switch flag and the N_As / N_Ar bus-level confirmation timers. Written from public
  * descriptions of the protocol, not from the (paid) standard text. Cross-checked against the
  * python-can-isotp library (scripts/crosscheck_isotp.py); not tested on real hardware or
  * against a commercial diagnostic stack.
@@ -51,9 +51,19 @@ typedef enum {
     ISOTP_ERR_NO_MESSAGE       /**< isotp_receive() with nothing to read */
 } isotp_status_t;
 
+/**
+ * Where the ISO-TP header starts in a frame.
+ *  - NORMAL:   byte 0 is the protocol control byte (the CAN id alone addresses the link).
+ *  - EXTENDED: byte 0 is a target address; the receiver only takes frames whose byte 0 is rx_addr.
+ *  - MIXED:    byte 0 is an address extension, the same value in both directions (tx_addr == rx_addr).
+ * With EXTENDED or MIXED every frame carries one data byte less (a classic single frame holds 6).
+ */
+typedef enum { ISOTP_ADDR_NORMAL = 0, ISOTP_ADDR_EXTENDED, ISOTP_ADDR_MIXED } isotp_addressing_t;
+
 typedef struct {
     uint32_t tx_id;       /**< CAN id we transmit on */
-    uint32_t rx_id;       /**< CAN id we listen on (must differ from tx_id) */
+    uint32_t rx_id;       /**< CAN id we listen on (must differ from tx_id, except in EXTENDED
+                               addressing with different tx_addr and rx_addr) */
     bool     extended;    /**< both ids are 29-bit */
     uint8_t  block_size;  /**< BS we advertise in our FC frames (0 = send everything) */
     uint8_t  stmin;       /**< STmin we advertise: 0..0x7F ms, or 0xF1..0xF9 = 100..900 us */
@@ -63,6 +73,9 @@ typedef struct {
     bool     pad_enabled; /**< pad every frame to 8 bytes with pad_byte */
     uint8_t  pad_byte;    /**< also fills the padding CAN FD frames need to reach a legal length */
     uint8_t  tx_dl;       /**< frame data length this link sends: 8 (classic) or 12, 16, 20, 24, 32, 48, 64 (CAN FD) */
+    isotp_addressing_t addressing; /**< NORMAL (default), EXTENDED or MIXED */
+    uint8_t  tx_addr;     /**< EXTENDED: target address we write in byte 0; MIXED: address extension */
+    uint8_t  rx_addr;     /**< byte 0 a received frame must carry (EXTENDED: our own address) */
 } isotp_config_t;
 
 typedef enum { ISOTP_TX_IDLE = 0, ISOTP_TX_SEND_SF, ISOTP_TX_SEND_FF, ISOTP_TX_WAIT_FC,
@@ -104,7 +117,8 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
 isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len, uint32_t now_ms);
 
 /**
- * Feed one received CAN frame. Frames for other ids are ignored (returns ISOTP_OK).
+ * Feed one received CAN frame. Frames for other ids, or (EXTENDED / MIXED) with another address
+ * byte, are ignored (returns ISOTP_OK).
  * Protocol violations abort the affected transfer and return the matching error.
  */
 isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms);

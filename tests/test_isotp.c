@@ -1292,6 +1292,190 @@ static void test_receive_buffer_limits_long_messages(void)
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_RX_OVERFLOW, isotp_on_frame(&rx, &f, 0));
 }
 
+/* ---------------------------------------------------------------- extended and mixed addressing */
+/* A is node 0x10, B is node 0x20. Extended: byte 0 of every frame is the TARGET's address, so A
+ * writes 0x20 and accepts 0x10. Mixed: byte 0 is one address extension, the same both ways. */
+static void use_extended(void)
+{
+    ca.addressing = cb.addressing = ISOTP_ADDR_EXTENDED;
+    ca.tx_addr = 0x20U; ca.rx_addr = 0x10U;
+    cb.tx_addr = 0x10U; cb.rx_addr = 0x20U;
+}
+
+static void use_mixed(void)
+{
+    ca.addressing = cb.addressing = ISOTP_ADDR_MIXED;
+    ca.tx_addr = ca.rx_addr = cb.tx_addr = cb.rx_addr = 0x99U;
+}
+
+static void test_addressing_config_rules(void)
+{
+    isotp_link_t l;
+    isotp_config_t c;
+    OK(isotp_config_default(&c, 0x600U, 0x600U));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, lbuf, 10)); /* normal: ids must differ */
+    c.addressing = ISOTP_ADDR_EXTENDED;
+    c.tx_addr = c.rx_addr = 0x10U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, lbuf, 10)); /* same id and same byte */
+    c.rx_addr = 0x20U;
+    OK(isotp_init(&l, &c, lbuf, 10)); /* one id, told apart by the address byte */
+    c.addressing = ISOTP_ADDR_MIXED;
+    c.rx_id = 0x601U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, lbuf, 10)); /* mixed: one extension */
+    c.rx_addr = 0x10U;
+    OK(isotp_init(&l, &c, lbuf, 10));
+    c.rx_id = 0x600U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, lbuf, 10)); /* mixed: ids must differ */
+    c.rx_id = 0x601U;
+    c.addressing = (isotp_addressing_t)3;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, lbuf, 10));
+}
+
+/* Classic frames, extended addressing: SF holds 6 bytes, FF 5, CF 6, FC is 4 bytes before padding. */
+static void test_extended_addressing_classic_frame_layout(void)
+{
+    use_extended();
+    ca.pad_enabled = cb.pad_enabled = false;
+    start();
+    transfer_ok(0, 6, 1);
+    TEST_ASSERT_EQUAL_UINT(1, bus.n_trace);
+    const can_frame_t *sf = &bus.trace[0].frame;
+    TEST_ASSERT_EQUAL_UINT8(8, sf->dlc);
+    TEST_ASSERT_EQUAL_HEX8(0x20, sf->data[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x06, sf->data[1]);
+    TEST_ASSERT_EQUAL_MEMORY(msg, &sf->data[2], 6);
+
+    start();
+    transfer_ok(0, 7, 2); /* one byte too many for a SF: FF (5 bytes) + one CF (2 bytes) */
+    TEST_ASSERT_EQUAL_UINT(3, bus.n_trace);
+    const can_frame_t *ff = &bus.trace[0].frame, *fc = &bus.trace[1].frame, *cf = &bus.trace[2].frame;
+    const uint8_t ff_want[8] = {0x20, 0x10, 0x07, msg[0], msg[1], msg[2], msg[3], msg[4]};
+    TEST_ASSERT_EQUAL_UINT8(8, ff->dlc);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(ff_want, ff->data, 8);
+    const uint8_t fc_want[4] = {0x10, 0x30, 0x00, 0x00}; /* from B, addressed to A */
+    TEST_ASSERT_EQUAL_UINT(1, bus.trace[1].from);
+    TEST_ASSERT_EQUAL_UINT8(4, fc->dlc);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(fc_want, fc->data, 4);
+    const uint8_t cf_want[4] = {0x20, 0x21, msg[5], msg[6]};
+    TEST_ASSERT_EQUAL_UINT8(4, cf->dlc);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(cf_want, cf->data, 4);
+}
+
+/* CAN FD, 12-byte frames, mixed addressing: up to 6 bytes keep the 1-byte SF header, 7..9 use the
+ * 2-byte escape header, 10 needs a FF (12 - 1 - 2 = 9 data bytes) + one CF. */
+static void test_mixed_addressing_can_fd_single_frame_edges(void)
+{
+    use_mixed();
+    ca.tx_dl = cb.tx_dl = 12U;
+    ca.pad_enabled = cb.pad_enabled = false;
+    const uint8_t hdr_len[] = {1, 1, 1, 1, 1, 1, 2, 2, 2}; /* length 1..9 */
+    for (uint8_t len = 1; len <= 9; len++) {
+        start();
+        transfer_ok(0, len, len);
+        TEST_ASSERT_EQUAL_UINT(1, bus.n_trace);
+        const can_frame_t *f = &bus.trace[0].frame;
+        TEST_ASSERT_EQUAL_HEX8(0x99, f->data[0]);
+        if (hdr_len[len - 1U] == 1U) {
+            TEST_ASSERT_EQUAL_HEX8(len, f->data[1]);
+            TEST_ASSERT_EQUAL_UINT8(2U + len, f->dlc);
+        } else {
+            TEST_ASSERT_EQUAL_HEX8(0x00, f->data[1]);
+            TEST_ASSERT_EQUAL_HEX8(len, f->data[2]);
+            TEST_ASSERT_EQUAL_UINT8(12, f->dlc); /* 3 + len (10..12) rounded up to the legal 12 */
+        }
+    }
+    start();
+    transfer_ok(0, 10, 3);
+    TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 0, PCI_FF));
+    TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 0, PCI_CF));
+}
+
+/* Every length 1..300 plus long ones, both modes, classic and 64-byte frames; frame counts follow
+ * from the capacities with one address byte: SF 7-1 (FD: dl-3), FF dl-3, CF dl-2. */
+static void test_addressed_transfers_all_lengths(void)
+{
+    const uint8_t dls[2] = {8, 64};
+    for (unsigned m = 0; m < 2; m++) {
+        for (unsigned k = 0; k < 2; k++) {
+            setUp();
+            if (m == 0) use_extended(); else use_mixed();
+            ca.tx_dl = cb.tx_dl = dls[k];
+            const unsigned dl = dls[k], sf_max = (dl == 8U) ? 6U : dl - 3U;
+            for (uint32_t len = 1; len <= 300; len++) {
+                start();
+                transfer_ok(len & 1U, len, len);
+                const unsigned from = len & 1U;
+                if (len <= sf_max) {
+                    TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, from, PCI_SF));
+                    TEST_ASSERT_EQUAL_UINT(0, sim_count(&bus, from, PCI_FF));
+                } else {
+                    TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, from, PCI_FF));
+                    TEST_ASSERT_EQUAL_UINT(ceil_div(len - (dl - 3U), dl - 2U), sim_count(&bus, from, PCI_CF));
+                }
+            }
+            const uint32_t longs[3] = {4095, 4096, 9000}; /* 4096 and up: 32-bit length escape, FF dl-7 */
+            for (unsigned i = 0; i < 3; i++) {
+                start_big();
+                transfer_ok(i & 1U, longs[i], i);
+                const unsigned ff = (longs[i] > 4095U) ? dl - 7U : dl - 3U;
+                TEST_ASSERT_EQUAL_UINT(ceil_div(longs[i] - ff, dl - 2U), sim_count(&bus, i & 1U, PCI_CF));
+            }
+        }
+    }
+}
+
+/* Two links on ONE CAN id, told apart only by the address byte. */
+static void test_extended_addressing_shares_one_can_id(void)
+{
+    use_extended();
+    ca.tx_id = ca.rx_id = cb.tx_id = cb.rx_id = 0x600U;
+    start();
+    transfer_ok(0, 100, 1);
+    transfer_ok(1, 50, 2);
+    /* A frame A itself sent (byte 0x20) is not for A (it accepts 0x10). */
+    isotp_link_t a;
+    OK(isotp_init(&a, &ca, lbuf, sizeof lbuf));
+    const uint8_t own[8] = {0x20, 0x03, 1, 2, 3, 0xCC, 0xCC, 0xCC};
+    const can_frame_t f = mkf(0x600, 8, own);
+    OK(isotp_on_frame(&a, &f, 0));
+    TEST_ASSERT_FALSE(isotp_rx_ready(&a));
+}
+
+static void feed_addr(isotp_link_t *l, uint8_t dlc, const uint8_t *d, isotp_status_t want)
+{
+    const can_frame_t f = mkf(0x7E0, dlc, d);
+    TEST_ASSERT_EQUAL_INT(want, isotp_on_frame(l, &f, 0));
+}
+
+/* Bare link B (accepts 0x20): frames with another address byte are ignored, even mid-message. */
+static void test_extended_addressing_filters_on_the_address_byte(void)
+{
+    use_extended();
+    isotp_link_t b;
+    OK(isotp_init(&b, &cb, lbuf, sizeof lbuf));
+    const uint8_t other_sf[8] = {0x21, 0x03, 1, 2, 3, 0, 0, 0};
+    feed_addr(&b, 8, other_sf, ISOTP_OK);
+    feed_addr(&b, 0, other_sf, ISOTP_OK); /* no address byte at all: cannot be for us */
+    TEST_ASSERT_FALSE(isotp_rx_ready(&b));
+    const uint8_t only_addr[1] = {0x20};
+    feed_addr(&b, 1, only_addr, ISOTP_ERR_INVALID_FRAME); /* ours, but no PCI byte */
+    const uint8_t bad_ff[8] = {0x20, 0x10, 0x06, 1, 2, 3, 4, 5}; /* 6 bytes fit an addressed SF */
+    feed_addr(&b, 8, bad_ff, ISOTP_ERR_INVALID_FRAME);
+
+    const uint8_t ff[8] = {0x20, 0x10, 0x0B, 1, 2, 3, 4, 5}; /* 11 bytes: FF 5 + CF 6 */
+    feed_addr(&b, 8, ff, ISOTP_OK);
+    const uint8_t foreign_cf[8] = {0x30, 0x25, 9, 9, 9, 9, 9, 9}; /* wrong SN too: must not abort */
+    feed_addr(&b, 8, foreign_cf, ISOTP_OK);
+    const uint8_t cf[8] = {0x20, 0x21, 6, 7, 8, 9, 10, 11};
+    feed_addr(&b, 8, cf, ISOTP_OK);
+    uint32_t n = 0;
+    OK(isotp_receive(&b, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(11, n);
+    for (uint8_t i = 0; i < 11; i++) {
+        TEST_ASSERT_EQUAL_UINT8(i + 1U, got[i]);
+    }
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1356,5 +1540,11 @@ int main(void)
     RUN_TEST(test_escape_message_larger_than_the_buffer_is_refused_with_overflow);
     RUN_TEST(test_escape_received_on_a_bare_link);
     RUN_TEST(test_receive_buffer_limits_long_messages);
+    RUN_TEST(test_addressing_config_rules);
+    RUN_TEST(test_extended_addressing_classic_frame_layout);
+    RUN_TEST(test_mixed_addressing_can_fd_single_frame_edges);
+    RUN_TEST(test_addressed_transfers_all_lengths);
+    RUN_TEST(test_extended_addressing_shares_one_can_id);
+    RUN_TEST(test_extended_addressing_filters_on_the_address_byte);
     return UNITY_END();
 }

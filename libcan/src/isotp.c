@@ -12,16 +12,23 @@
 #define FS_WAIT 0x1U     /* wait */
 #define FS_OVERFLOW 0x2U /* receiver buffer too small */
 
-/* Payload capacity of one frame whose data length (CAN_DL) is dl bytes. With dl == 8 these are the
- * classic numbers (SF 7, FF 6, CF 7); larger CAN FD frames use a 2-byte header for the SF and FF. */
-static uint8_t sf_capacity(uint8_t dl)
+/* Address bytes in front of the ISO-TP header: 0 (normal) or 1 (extended / mixed). */
+static uint8_t addr_len(const isotp_config_t *cfg)
 {
-    return (dl <= CAN_MAX_DLC) ? (uint8_t)ISOTP_SF_MAX_DATA : (uint8_t)(dl - 2U);
+    return (cfg->addressing == ISOTP_ADDR_NORMAL) ? (uint8_t)0U : (uint8_t)1U;
 }
 
-static uint8_t cf_capacity(uint8_t dl)
+/* Payload capacity of one frame whose data length (CAN_DL) is dl bytes, with a address bytes.
+ * With dl == 8 and a == 0 these are the classic numbers (SF 7, FF 6, CF 7); larger CAN FD frames
+ * use a 2-byte header for the SF and FF. Every address byte takes one payload byte. */
+static uint8_t sf_capacity(uint8_t dl, uint8_t a)
 {
-    return (uint8_t)(dl - 1U);
+    return (dl <= CAN_MAX_DLC) ? (uint8_t)(ISOTP_SF_MAX_DATA - a) : (uint8_t)(dl - 2U - a);
+}
+
+static uint8_t cf_capacity(uint8_t dl, uint8_t a)
+{
+    return (uint8_t)(dl - 1U - a);
 }
 
 /* A sender's frame size: classic 8, or a legal CAN FD length above it. */
@@ -78,14 +85,15 @@ static uint8_t stmin_to_ms(uint8_t raw)
     return 127U;
 }
 
-/* Build a frame of hdr_len + n bytes. The caller guarantees hdr_len + n <= cfg.tx_dl.
+/* Build a frame of [address byte] + hdr_len + n bytes. The caller guarantees the total <= cfg.tx_dl.
  * Classic link (tx_dl == 8): padded to 8 bytes if pad_enabled, otherwise exactly hdr_len + n.
  * CAN FD link: rounded up to the next legal CAN FD length (frames of up to 8 bytes keep their
  * length unless pad_enabled asks for 8); the padding bytes are cfg.pad_byte. */
 static void make_frame(const isotp_link_t *l, can_frame_t *f, const uint8_t *hdr, uint8_t hdr_len,
                        const uint8_t *payload, uint8_t n)
 {
-    const uint8_t total = (uint8_t)(hdr_len + n);
+    const uint8_t a     = addr_len(&l->cfg);
+    const uint8_t total = (uint8_t)(a + hdr_len + n);
     uint8_t       dlc;
     if (l->cfg.tx_dl <= CAN_MAX_DLC) {
         dlc = l->cfg.pad_enabled ? (uint8_t)CAN_MAX_DLC : total;
@@ -101,9 +109,10 @@ static void make_frame(const isotp_link_t *l, can_frame_t *f, const uint8_t *hdr
     f->fd       = l->cfg.tx_dl > CAN_MAX_DLC;
     f->dlc      = dlc;
     memset(f->data, l->cfg.pad_byte, dlc);
-    memcpy(f->data, hdr, hdr_len);
+    f->data[0] = l->cfg.tx_addr; /* overwritten by the header in normal addressing */
+    memcpy(&f->data[a], hdr, hdr_len);
     if (n > 0U) {
-        memcpy(&f->data[hdr_len], payload, n);
+        memcpy(&f->data[a + hdr_len], payload, n);
     }
 }
 
@@ -136,7 +145,13 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
         return ISOTP_ERR_NULL_ARG;
     }
     const uint32_t max_id = cfg->extended ? CAN_MAX_EXT_ID : CAN_MAX_STD_ID;
-    if (cfg->tx_id > max_id || cfg->rx_id > max_id || cfg->tx_id == cfg->rx_id ||
+    /* one id may serve both directions only when the address byte tells them apart */
+    const bool shared_id_ok = cfg->addressing == ISOTP_ADDR_EXTENDED && cfg->tx_addr != cfg->rx_addr;
+    if (cfg->addressing > ISOTP_ADDR_MIXED ||
+        (cfg->addressing == ISOTP_ADDR_MIXED && cfg->tx_addr != cfg->rx_addr)) {
+        return ISOTP_ERR_INVALID_CONFIG;
+    }
+    if (cfg->tx_id > max_id || cfg->rx_id > max_id || (cfg->tx_id == cfg->rx_id && !shared_id_ok) ||
         !stmin_valid(cfg->stmin) || cfg->n_bs_ms == 0U || cfg->n_bs_ms > 0x7FFFFFFFU ||
         cfg->n_cr_ms == 0U || cfg->n_cr_ms > 0x7FFFFFFFU || rx_cap == 0U ||
         !tx_dl_valid(cfg->tx_dl)) {
@@ -180,7 +195,8 @@ isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len,
     link->tx_off   = 0U;
     link->tx_sn    = 0U;
     link->tx_wft   = 0U;
-    link->tx_state = (len <= sf_capacity(link->cfg.tx_dl)) ? ISOTP_TX_SEND_SF : ISOTP_TX_SEND_FF;
+    link->tx_state = (len <= sf_capacity(link->cfg.tx_dl, addr_len(&link->cfg))) ? ISOTP_TX_SEND_SF
+                                                                                 : ISOTP_TX_SEND_FF;
     return ISOTP_OK;
 }
 
@@ -228,12 +244,12 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
 
     switch (link->tx_state) {
     case ISOTP_TX_SEND_SF: {
-        /* up to 7 bytes: one header byte holds the length; longer (CAN FD only): 0x00, length */
-        const uint8_t hdr[2] = {(link->tx_len <= ISOTP_SF_MAX_DATA)
-                                    ? (uint8_t)((PCI_SF << 4) | link->tx_len)
-                                    : (uint8_t)(PCI_SF << 4),
-                                (uint8_t)link->tx_len};
-        const uint8_t hdr_len = (link->tx_len <= ISOTP_SF_MAX_DATA) ? 1U : 2U;
+        /* up to 7 bytes (6 with an address byte): one header byte holds the length;
+         * longer (CAN FD only): 0x00, length */
+        const bool    short_sf = link->tx_len <= sf_capacity(ISOTP_DL_CLASSIC, addr_len(&link->cfg));
+        const uint8_t hdr[2]   = {short_sf ? (uint8_t)((PCI_SF << 4) | link->tx_len) : (uint8_t)(PCI_SF << 4),
+                                  (uint8_t)link->tx_len};
+        const uint8_t hdr_len  = short_sf ? 1U : 2U;
         make_frame(link, out, hdr, hdr_len, link->tx_data, (uint8_t)link->tx_len);
         link->tx_state = ISOTP_TX_IDLE;
         *have_frame    = true;
@@ -248,7 +264,7 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
                                   escape ? 0U : (uint8_t)(n & 0xFFU),
                                   (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
         const uint8_t  hdr_len = escape ? 6U : 2U;
-        const uint8_t  ff_data = (uint8_t)(link->cfg.tx_dl - hdr_len);
+        const uint8_t  ff_data = (uint8_t)(link->cfg.tx_dl - addr_len(&link->cfg) - hdr_len);
         make_frame(link, out, hdr, hdr_len, link->tx_data, ff_data);
         link->tx_off      = ff_data;
         link->tx_sn       = 1U;
@@ -263,7 +279,7 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
             break; /* honour the receiver's STmin */
         }
         const uint32_t remaining = link->tx_len - link->tx_off;
-        const uint8_t  cf_data   = cf_capacity(link->cfg.tx_dl);
+        const uint8_t  cf_data   = cf_capacity(link->cfg.tx_dl, addr_len(&link->cfg));
         const uint8_t  n         = (remaining > cf_data) ? cf_data : (uint8_t)remaining;
         const uint8_t  hdr[1]    = {(uint8_t)((PCI_CF << 4) | (link->tx_sn & 0xFU))};
         make_frame(link, out, hdr, 1U, &link->tx_data[link->tx_off], n);
@@ -290,21 +306,26 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
 
 /* ---- receiving --------------------------------------------------------- */
 
-static isotp_status_t rx_single_frame(isotp_link_t *l, const can_frame_t *f)
+/* The handlers below see the frame through a view without the address byte (if any):
+ *   d  = the ISO-TP bytes (d[0] is the protocol control byte)
+ *   n  = how many there are (frame length minus the address byte, always >= 1)
+ *   dl = the whole frame's length, which decides classic vs CAN FD rules */
+
+static isotp_status_t rx_single_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl)
 {
-    const uint8_t nibble = f->data[0] & 0x0FU;
+    const uint8_t nibble = d[0] & 0x0FU;
     uint8_t       len;
     uint8_t       off;
     if (nibble != 0U) { /* classic header: the length is in the low nibble, frame is at most 8 bytes */
         len = nibble;
         off = 1U;
-        if (len > ISOTP_SF_MAX_DATA || f->dlc > CAN_MAX_DLC || f->dlc < (uint8_t)(1U + len)) {
+        if (dl > CAN_MAX_DLC || n < (uint8_t)(1U + len)) { /* also caps len at 7 (6 with an address) */
             return ISOTP_ERR_INVALID_FRAME;
         }
     } else { /* escape header (CAN FD): 0x00, then the length in the second byte */
-        len = f->data[1];
+        len = d[1];
         off = 2U;
-        if (f->dlc <= CAN_MAX_DLC || len == 0U || len > (uint8_t)(f->dlc - 2U)) {
+        if (dl <= CAN_MAX_DLC || len == 0U || len > (uint8_t)(n - 2U)) {
             return ISOTP_ERR_INVALID_FRAME;
         }
     }
@@ -315,29 +336,30 @@ static isotp_status_t rx_single_frame(isotp_link_t *l, const can_frame_t *f)
     if (len > l->rx_cap) {
         return ISOTP_ERR_RX_OVERFLOW;
     }
-    memcpy(l->rx_buf, &f->data[off], len);
+    memcpy(l->rx_buf, &d[off], len);
     l->rx_len   = len;
     l->rx_off   = len; /* keep rx_off <= rx_len: it may still hold a longer, earlier message's count */
     l->rx_state = ISOTP_RX_COMPLETE;
     return ISOTP_OK;
 }
 
-static isotp_status_t rx_first_frame(isotp_link_t *l, const can_frame_t *f, uint32_t now_ms)
+static isotp_status_t rx_first_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl,
+                                     uint32_t now_ms)
 {
-    /* An FF always fills the sender's frame, and that size is what the sender will use for every CF. */
-    if (f->dlc < CAN_MAX_DLC) {
+    /* An FF always fills the sender's frame, and that size is what the sender will use for every CF.
+     * dl >= 8 also guarantees n >= 7, so the escape's bytes d[2..5] exist. */
+    if (dl < CAN_MAX_DLC) {
         return ISOTP_ERR_INVALID_FRAME;
     }
-    uint32_t      len = ((uint32_t)(f->data[0] & 0x0FU) << 8) | f->data[1];
-    uint8_t       hdr = 2U;
+    uint32_t len = ((uint32_t)(d[0] & 0x0FU) << 8) | d[1];
+    uint8_t  hdr = 2U;
     if (len == 0U) { /* escape: 32-bit big-endian length in bytes 2..5 */
-        len = ((uint32_t)f->data[2] << 24) | ((uint32_t)f->data[3] << 16) | ((uint32_t)f->data[4] << 8) |
-              f->data[5];
+        len = ((uint32_t)d[2] << 24) | ((uint32_t)d[3] << 16) | ((uint32_t)d[4] << 8) | d[5];
         hdr = 6U;
         if (len <= ISOTP_FF_DL_12BIT_MAX) {
             return ISOTP_ERR_INVALID_FRAME; /* the escape is only for lengths the 12-bit field cannot hold */
         }
-    } else if (len <= sf_capacity(f->dlc)) {
+    } else if (len <= sf_capacity(dl, addr_len(&l->cfg))) {
         return ISOTP_ERR_INVALID_FRAME; /* would have fitted a single frame of this size */
     }
     if (l->rx_state == ISOTP_RX_COMPLETE) {
@@ -349,9 +371,9 @@ static isotp_status_t rx_first_frame(isotp_link_t *l, const can_frame_t *f, uint
         l->fc_status  = (uint8_t)FS_OVERFLOW;
         return ISOTP_ERR_RX_OVERFLOW;
     }
-    l->rx_dl = f->dlc;
-    const uint8_t ff_data = (uint8_t)(f->dlc - hdr);
-    memcpy(l->rx_buf, &f->data[hdr], ff_data);
+    l->rx_dl = dl;
+    const uint8_t ff_data = (uint8_t)(n - hdr);
+    memcpy(l->rx_buf, &d[hdr], ff_data);
     l->rx_len      = len;
     l->rx_off      = ff_data;
     l->rx_sn       = 1U;
@@ -363,26 +385,27 @@ static isotp_status_t rx_first_frame(isotp_link_t *l, const can_frame_t *f, uint
     return ISOTP_OK;
 }
 
-static isotp_status_t rx_consecutive_frame(isotp_link_t *l, const can_frame_t *f, uint32_t now_ms)
+static isotp_status_t rx_consecutive_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl,
+                                           uint32_t now_ms)
 {
     if (l->rx_state != ISOTP_RX_RECEIVING) {
         return ISOTP_OK; /* stray CF: ignored */
     }
-    if ((f->data[0] & 0x0FU) != l->rx_sn) {
+    if ((d[0] & 0x0FU) != l->rx_sn) {
         rx_abort(l);
         return ISOTP_ERR_WRONG_SN;
     }
     const uint32_t remaining = l->rx_len - l->rx_off;
-    const uint8_t  cf_data   = cf_capacity(l->rx_dl);
-    const uint8_t  n         = (remaining > cf_data) ? cf_data : (uint8_t)remaining;
+    const uint8_t  cf_data   = cf_capacity(l->rx_dl, addr_len(&l->cfg));
+    const uint8_t  take      = (remaining > cf_data) ? cf_data : (uint8_t)remaining;
     /* every CF but the last is as long as the FF was; the last one only has to hold its data */
-    if (f->dlc < (uint8_t)(1U + n) || (n == cf_data && f->dlc != l->rx_dl) ||
-        (uint32_t)l->rx_off + n > l->rx_cap) {
+    if (n < (uint8_t)(1U + take) || (take == cf_data && dl != l->rx_dl) ||
+        (uint32_t)l->rx_off + take > l->rx_cap) {
         rx_abort(l);
         return ISOTP_ERR_INVALID_FRAME;
     }
-    memcpy(&l->rx_buf[l->rx_off], &f->data[1], n);
-    l->rx_off = l->rx_off + n;
+    memcpy(&l->rx_buf[l->rx_off], &d[1], take);
+    l->rx_off = l->rx_off + take;
     if (l->rx_off >= l->rx_len) {
         l->rx_state = ISOTP_RX_COMPLETE;
         return ISOTP_OK;
@@ -398,19 +421,19 @@ static isotp_status_t rx_consecutive_frame(isotp_link_t *l, const can_frame_t *f
     return ISOTP_OK;
 }
 
-static isotp_status_t tx_flow_control(isotp_link_t *l, const can_frame_t *f, uint32_t now_ms)
+static isotp_status_t tx_flow_control(isotp_link_t *l, const uint8_t *d, uint8_t n, uint32_t now_ms)
 {
     if (l->tx_state != ISOTP_TX_WAIT_FC) {
         return ISOTP_OK; /* unexpected FC: ignored */
     }
-    if (f->dlc < 3U) {
+    if (n < 3U) {
         return ISOTP_ERR_INVALID_FRAME;
     }
-    switch (f->data[0] & 0x0FU) {
+    switch (d[0] & 0x0FU) {
     case FS_CTS:
-        l->tx_bs        = f->data[1];
-        l->tx_bs_left   = f->data[1];
-        l->tx_stmin_ms  = stmin_to_ms(f->data[2]);
+        l->tx_bs        = d[1];
+        l->tx_bs_left   = d[1];
+        l->tx_stmin_ms  = stmin_to_ms(d[2]);
         l->tx_wft       = 0U;
         l->tx_next_cf   = now_ms; /* first CF of a block may go out at once */
         l->tx_state     = ISOTP_TX_SEND_CF;
@@ -443,14 +466,20 @@ isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint
     if (frame->id != link->cfg.rx_id || frame->extended != link->cfg.extended) {
         return ISOTP_OK; /* not addressed to this link */
     }
-    if (frame->dlc == 0U) {
+    const uint8_t a = addr_len(&link->cfg);
+    if (a == 1U && (frame->dlc == 0U || frame->data[0] != link->cfg.rx_addr)) {
+        return ISOTP_OK; /* same id, but no address byte or another node's: not for this link */
+    }
+    if (frame->dlc <= a) {
         return ISOTP_ERR_INVALID_FRAME; /* no PCI byte */
     }
-    switch ((uint8_t)(frame->data[0] >> 4)) {
-    case PCI_SF: return rx_single_frame(link, frame);
-    case PCI_FF: return rx_first_frame(link, frame, now_ms);
-    case PCI_CF: return rx_consecutive_frame(link, frame, now_ms);
-    case PCI_FC: return tx_flow_control(link, frame, now_ms);
+    const uint8_t *d = &frame->data[a];
+    const uint8_t  n = (uint8_t)(frame->dlc - a);
+    switch ((uint8_t)(d[0] >> 4)) {
+    case PCI_SF: return rx_single_frame(link, d, n, frame->dlc);
+    case PCI_FF: return rx_first_frame(link, d, n, frame->dlc, now_ms);
+    case PCI_CF: return rx_consecutive_frame(link, d, n, frame->dlc, now_ms);
+    case PCI_FC: return tx_flow_control(link, d, n, now_ms);
     default:     return ISOTP_ERR_INVALID_FRAME;
     }
 }

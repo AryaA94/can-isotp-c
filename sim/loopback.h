@@ -138,12 +138,14 @@ static inline void sim_run(sim_bus_t *b, uint32_t ms)
     }
 }
 
-/** Number of recorded frames from `from` whose PCI type (high nibble) is `pci`. */
+/** Number of recorded frames from `from` whose PCI type (high nibble) is `pci`. With extended or
+ *  mixed addressing the PCI byte comes after the address byte. */
 static inline unsigned sim_count(const sim_bus_t *b, unsigned from, unsigned pci)
 {
-    unsigned n = 0;
+    unsigned       n   = 0;
+    const unsigned off = (b->node[from].cfg.addressing == ISOTP_ADDR_NORMAL) ? 0U : 1U;
     for (unsigned i = 0; i < b->n_trace; i++) {
-        if (b->trace[i].from == from && (unsigned)(b->trace[i].frame.data[0] >> 4) == pci) {
+        if (b->trace[i].from == from && (unsigned)(b->trace[i].frame.data[off] >> 4) == pci) {
             n++;
         }
     }
