@@ -1,0 +1,733 @@
+/* ISO-TP: segmentation, reassembly and flow control, on a loopback bus and on a bare link.
+ * Expected frame counts, timings and sequence numbers are worked out from the protocol
+ * rules in the comments, not copied from the implementation. */
+#include <string.h>
+
+#include "unity.h"
+#include "loopback.h"
+
+#define PCI_SF 0U
+#define PCI_FF 1U
+#define PCI_FC 3U
+#define PCI_CF 2U
+
+static sim_bus_t       bus;
+static uint8_t         rxa[4095], rxb[4095];
+static isotp_config_t  ca, cb;
+static uint8_t         msg[4095], got[4095];
+
+#define OK(x) TEST_ASSERT_EQUAL_INT(ISOTP_OK, (x))
+
+void setUp(void)
+{
+    /* A transmits on 0x7E0 and listens on 0x7E8; B is the mirror image. */
+    OK(isotp_config_default(&ca, 0x7E0U, 0x7E8U));
+    OK(isotp_config_default(&cb, 0x7E8U, 0x7E0U));
+}
+void tearDown(void) {}
+
+static void start(void)
+{
+    OK(sim_init(&bus, &ca, rxa, (uint16_t)sizeof rxa, &cb, rxb, (uint16_t)sizeof rxb));
+}
+
+static void fill(uint8_t *p, uint16_t len, unsigned seed)
+{
+    for (unsigned i = 0; i < len; i++) {
+        p[i] = (uint8_t)(seed * 31U + i * 7U + (i >> 8));
+    }
+}
+
+static unsigned ceil_div(unsigned a, unsigned b)
+{
+    return (a + b - 1U) / b;
+}
+
+/* node `from` sends `len` bytes; the peer must receive exactly the same bytes. */
+static void transfer_ok(unsigned from, uint16_t len, unsigned seed)
+{
+    fill(msg, len, seed);
+    OK(isotp_send(&bus.node[from], msg, len, bus.now));
+    sim_run_until_quiet(&bus, 10000U);
+    TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
+    TEST_ASSERT_FALSE(isotp_tx_busy(&bus.node[from]));
+    uint16_t n = 0;
+    memset(got, 0, sizeof got);
+    OK(isotp_receive(&bus.node[1U - from], got, (uint16_t)sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(len, n);
+    TEST_ASSERT_EQUAL_MEMORY(msg, got, len);
+}
+
+/* ---------------------------------------------------------------- single frame */
+static void test_single_frame_all_lengths_padded_and_unpadded(void)
+{
+    for (int pad = 0; pad < 2; pad++) {
+        for (uint16_t len = 1; len <= 7; len++) {
+            ca.pad_enabled = cb.pad_enabled = (pad != 0);
+            start();
+            transfer_ok(0, len, len);
+            TEST_ASSERT_EQUAL_UINT(1, bus.n_trace); /* exactly one frame, no flow control */
+            const can_frame_t *f = &bus.trace[0].frame;
+            TEST_ASSERT_EQUAL_HEX8(len, f->data[0]); /* PCI: type 0, length in low nibble */
+            TEST_ASSERT_EQUAL_UINT8(pad ? 8 : (1 + len), f->dlc);
+            TEST_ASSERT_EQUAL_HEX32(0x7E0, f->id);
+            if (pad && len < 7) {
+                TEST_ASSERT_EQUAL_HEX8(0xCC, f->data[7]);
+            }
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- multi frame */
+static void test_multi_frame_all_lengths_8_to_300(void)
+{
+    for (uint16_t len = 8; len <= 300; len++) {
+        start();
+        transfer_ok(0, len, len);
+        /* FF carries 6 bytes, every CF 7. BS = 0: one FC, then all CFs. */
+        TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 0, PCI_FF));
+        TEST_ASSERT_EQUAL_UINT(ceil_div((unsigned)len - 6U, 7U), sim_count(&bus, 0, PCI_CF));
+        TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 1, PCI_FC));
+    }
+}
+
+static void test_multi_frame_large_lengths_up_to_4095(void)
+{
+    const uint16_t lens[] = {301, 500, 1000, 2047, 2048, 3000, 4000, 4094, 4095};
+    for (unsigned i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+        start();
+        transfer_ok(i & 1U, lens[i], i);
+        const unsigned from = i & 1U;
+        TEST_ASSERT_EQUAL_UINT(ceil_div((unsigned)lens[i] - 6U, 7U), sim_count(&bus, from, PCI_CF));
+    }
+}
+
+static void test_ff_length_field_encoding(void)
+{
+    start();
+    fill(msg, 0x0ABC, 1);
+    OK(isotp_send(&bus.node[0], msg, 0x0ABC, 0));
+    sim_step(&bus);
+    const can_frame_t *f = &bus.trace[0].frame;
+    TEST_ASSERT_EQUAL_HEX8(0x1A, f->data[0]); /* type 1, length bits 11..8 = 0xA */
+    TEST_ASSERT_EQUAL_HEX8(0xBC, f->data[1]);
+    TEST_ASSERT_EQUAL_MEMORY(msg, &f->data[2], 6);
+}
+
+static void test_sequence_numbers_wrap_after_15(void)
+{
+    start();
+    transfer_ok(0, 200, 5); /* 194 / 7 -> 28 CFs: SN 1..15, 0, 1..12 */
+    unsigned expect = 1, seen = 0;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 0 && (bus.trace[i].frame.data[0] >> 4) == PCI_CF) {
+            TEST_ASSERT_EQUAL_UINT(expect, bus.trace[i].frame.data[0] & 0xFU);
+            expect = (expect + 1U) & 0xFU;
+            seen++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(28, seen);
+}
+
+static void test_unpadded_multi_frame_last_cf_is_short(void)
+{
+    ca.pad_enabled = cb.pad_enabled = false;
+    start();
+    transfer_ok(0, 20, 3); /* 6 in the FF, then 7, then 7: all full. Use 18 for a short tail */
+    start();
+    transfer_ok(0, 18, 3); /* 6 + 7 + 5: last CF carries 5 bytes -> dlc 6 */
+    unsigned last = 0;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 0) last = i;
+    }
+    TEST_ASSERT_EQUAL_UINT8(6, bus.trace[last].frame.dlc);
+}
+
+/* ---------------------------------------------------------------- flow control */
+static void test_block_size_controls_number_of_flow_control_frames(void)
+{
+    const uint8_t  sizes[] = {1, 2, 3, 7, 15, 255};
+    const uint16_t lens[]  = {20, 100, 1000};
+    for (unsigned s = 0; s < sizeof sizes; s++) {
+        for (unsigned l = 0; l < 3; l++) {
+            cb.block_size = sizes[s]; /* B receives, so B's BS is what A must obey */
+            start();
+            transfer_ok(0, lens[l], s);
+            const unsigned cfs = ceil_div((unsigned)lens[l] - 6U, 7U);
+            /* one FC to start, then one after every full block that is not the last */
+            TEST_ASSERT_EQUAL_UINT(1U + (cfs - 1U) / sizes[s], sim_count(&bus, 1, PCI_FC));
+            TEST_ASSERT_EQUAL_UINT(cfs, sim_count(&bus, 0, PCI_CF));
+        }
+    }
+}
+
+static void test_flow_control_frame_contents(void)
+{
+    cb.block_size = 4;
+    cb.stmin      = 0x0A;
+    start();
+    transfer_ok(0, 50, 9);
+    const can_frame_t *fc = NULL;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 1) { fc = &bus.trace[i].frame; break; }
+    }
+    TEST_ASSERT_NOT_NULL(fc);
+    TEST_ASSERT_EQUAL_HEX8(0x30, fc->data[0]); /* FC, flow status CTS */
+    TEST_ASSERT_EQUAL_HEX8(4, fc->data[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x0A, fc->data[2]);
+    TEST_ASSERT_EQUAL_HEX32(0x7E8, fc->id);
+}
+
+static void check_stmin(uint8_t raw, unsigned expected_ms)
+{
+    cb.stmin = raw;
+    start();
+    transfer_ok(0, 60, raw); /* 8 CFs */
+    unsigned prev = 0, have_prev = 0, cfs = 0, fc_time = 0;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        const sim_trace_t *t = &bus.trace[i];
+        if (t->from == 1) fc_time = t->t_ms;
+        if (t->from == 0 && (t->frame.data[0] >> 4) == PCI_CF) {
+            if (have_prev) {
+                /* poll granularity is 1 ms, so the gap is exactly max(STmin, 1) */
+                TEST_ASSERT_EQUAL_UINT(expected_ms, t->t_ms - prev);
+            } else {
+                TEST_ASSERT_TRUE(t->t_ms > fc_time); /* first CF only after the FC arrived */
+            }
+            prev = t->t_ms; have_prev = 1; cfs++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(8, cfs);
+}
+
+static void test_stmin_is_respected(void)
+{
+    check_stmin(0x00, 1);  /* 0 ms: limited only by the 1 ms tick */
+    check_stmin(0x01, 1);
+    check_stmin(0x05, 5);
+    check_stmin(0x14, 20);
+    check_stmin(0x7F, 127);
+    check_stmin(0xF1, 1);  /* 100 us rounded up to one tick */
+    check_stmin(0xF9, 1);  /* 900 us rounded up to one tick */
+}
+
+static void test_full_duplex_both_directions_at_once(void)
+{
+    start();
+    uint8_t m2[600];
+    fill(msg, 300, 1);
+    fill(m2, 600, 2);
+    OK(isotp_send(&bus.node[0], msg, 300, 0));
+    OK(isotp_send(&bus.node[1], m2, 600, 0));
+    sim_run_until_quiet(&bus, 10000U);
+    TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
+    uint16_t n = 0;
+    OK(isotp_receive(&bus.node[1], got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(300, n);
+    TEST_ASSERT_EQUAL_MEMORY(msg, got, 300);
+    OK(isotp_receive(&bus.node[0], got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(600, n);
+    TEST_ASSERT_EQUAL_MEMORY(m2, got, 600);
+}
+
+static void test_back_to_back_messages(void)
+{
+    start();
+    for (unsigned i = 0; i < 20; i++) {
+        transfer_ok(i & 1U, (uint16_t)(1U + i * 37U), i);
+    }
+}
+
+static void test_timestamps_wrap_around_32_bit(void)
+{
+    cb.stmin = 3;
+    start();
+    /* 120 bytes = FF + 17 CFs at 3 ms spacing, about 55 ms in total. Start 20 ms before the
+     * 32-bit wrap so the clock crosses zero while the sender is waiting out STmin. */
+    bus.now = 0xFFFFFFECU;
+    transfer_ok(0, 120, 4);
+    TEST_ASSERT_TRUE(bus.now < 0x1000U); /* proves the clock really wrapped */
+}
+
+/* ---------------------------------------------------------------- timeouts and aborts */
+static bool drop_from_node1(void *ctx, unsigned seq, unsigned from, can_frame_t *f)
+{
+    (void)ctx; (void)seq; (void)f;
+    return from != 1U;
+}
+
+static void test_timeout_waiting_for_flow_control(void)
+{
+    start();
+    bus.filter = drop_from_node1; /* the FC never arrives */
+    fill(msg, 20, 1);
+    OK(isotp_send(&bus.node[0], msg, 20, 0));
+    sim_run(&bus, 1000); /* ticks 0..999: FF went out at t=0, N_Bs = 1000 ms */
+    TEST_ASSERT_FALSE(sim_has_err(&bus, 0, ISOTP_ERR_TIMEOUT_BS));
+    TEST_ASSERT_TRUE(isotp_tx_busy(&bus.node[0]));
+    sim_step(&bus); /* t = 1000 */
+    TEST_ASSERT_TRUE(sim_has_err(&bus, 0, ISOTP_ERR_TIMEOUT_BS));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&bus.node[0]));
+    OK(isotp_send(&bus.node[0], msg, 5, bus.now)); /* usable again */
+}
+
+static bool drop_cfs(void *ctx, unsigned seq, unsigned from, can_frame_t *f)
+{
+    (void)ctx; (void)seq;
+    return !(from == 0U && (f->data[0] >> 4) == PCI_CF);
+}
+
+static void test_timeout_waiting_for_consecutive_frame(void)
+{
+    start();
+    bus.filter = drop_cfs;
+    fill(msg, 100, 1);
+    OK(isotp_send(&bus.node[0], msg, 100, 0));
+    sim_run(&bus, 900);
+    TEST_ASSERT_FALSE(sim_has_err(&bus, 1, ISOTP_ERR_TIMEOUT_CR));
+    sim_run(&bus, 300);
+    TEST_ASSERT_TRUE(sim_has_err(&bus, 1, ISOTP_ERR_TIMEOUT_CR));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, bus.node[1].rx_state);
+    TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));
+}
+
+/* The filter type may modify frames; this one only reads. */
+// cppcheck-suppress constParameterCallback
+static bool drop_sn2_once(void *ctx, unsigned seq, unsigned from, can_frame_t *f)
+{
+    (void)seq;
+    bool *done = ctx;
+    if (!*done && from == 0U && (f->data[0] >> 4) == PCI_CF && (f->data[0] & 0xFU) == 2U) {
+        *done = true;
+        return false;
+    }
+    return true;
+}
+
+static void test_lost_consecutive_frame_aborts_reception(void)
+{
+    start();
+    bool done  = false;
+    bus.filter = drop_sn2_once;
+    bus.filter_ctx = &done;
+    fill(msg, 100, 7);
+    OK(isotp_send(&bus.node[0], msg, 100, 0));
+    sim_run_until_quiet(&bus, 5000);
+    TEST_ASSERT_TRUE(sim_has_err(&bus, 1, ISOTP_ERR_WRONG_SN)); /* SN 3 arrived, 2 expected */
+    TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));            /* nothing delivered */
+    TEST_ASSERT_FALSE(isotp_tx_busy(&bus.node[0]));
+    /* the link recovers: a fresh message goes through */
+    bus.filter = NULL;
+    bus.n_err[0] = bus.n_err[1] = 0;
+    transfer_ok(0, 64, 8);
+}
+
+static void test_receiver_overflow_is_reported_to_sender(void)
+{
+    start();
+    OK(isotp_init(&bus.node[1], &cb, rxb, 100)); /* B can only hold 100 bytes */
+    fill(msg, 200, 1);
+    OK(isotp_send(&bus.node[0], msg, 200, 0));
+    sim_run_until_quiet(&bus, 2000);
+    TEST_ASSERT_TRUE(sim_has_err(&bus, 1, ISOTP_ERR_RX_OVERFLOW));
+    TEST_ASSERT_TRUE(sim_has_err(&bus, 0, ISOTP_ERR_PEER_OVERFLOW));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&bus.node[0]));
+    TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));
+    TEST_ASSERT_EQUAL_UINT(0, sim_count(&bus, 0, PCI_CF)); /* no CF was ever sent */
+    /* a message that fits still works */
+    bus.n_err[0] = bus.n_err[1] = 0;
+    fill(msg, 100, 2);
+    OK(isotp_send(&bus.node[0], msg, 100, bus.now));
+    sim_run_until_quiet(&bus, 2000);
+    uint16_t n = 0;
+    OK(isotp_receive(&bus.node[1], got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(100, n);
+}
+
+/* ---------------------------------------------------------------- bare-link tests */
+static isotp_link_t L;
+static uint8_t      lbuf[4095];
+
+static can_frame_t mkf(uint32_t id, uint8_t dlc, const uint8_t *d)
+{
+    can_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.id  = id;
+    f.dlc = dlc;
+    if (dlc > 0U && dlc <= 8U) memcpy(f.data, d, dlc);
+    return f;
+}
+
+/* L transmits on 0x7E8 and listens on 0x7E0 (it plays node B). */
+static void link_init(void)
+{
+    OK(isotp_init(&L, &cb, lbuf, sizeof lbuf));
+}
+
+static can_frame_t poll_frame(uint32_t now, bool *have)
+{
+    can_frame_t f;
+    memset(&f, 0, sizeof f);
+    OK(isotp_poll(&L, now, &f, have));
+    return f;
+}
+
+static void feed(uint8_t dlc, const uint8_t *d, isotp_status_t want)
+{
+    const can_frame_t f = mkf(0x7E0, dlc, d);
+    TEST_ASSERT_EQUAL_INT(want, isotp_on_frame(&L, &f, 0));
+}
+
+static void test_flow_control_wait_frames_then_clear_to_send(void)
+{
+    link_init();
+    fill(msg, 20, 1);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool have = false;
+    (void)poll_frame(0, &have); /* FF */
+    TEST_ASSERT_TRUE(have);
+    const uint8_t wait[3] = {0x31, 0, 0}, cts[3] = {0x30, 0, 0};
+    const can_frame_t w = mkf(0x7E0, 3, wait), c = mkf(0x7E0, 3, cts);
+    OK(isotp_on_frame(&L, &w, 100));
+    OK(isotp_on_frame(&L, &w, 200));
+    OK(isotp_on_frame(&L, &w, 300));
+    (void)poll_frame(300, &have);
+    TEST_ASSERT_FALSE(have); /* still waiting */
+    OK(isotp_on_frame(&L, &c, 400));
+    const can_frame_t cf = poll_frame(400, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x21, cf.data[0]);
+}
+
+static void test_wait_frames_restart_the_timer(void)
+{
+    link_init();
+    fill(msg, 20, 1);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool have = false;
+    (void)poll_frame(0, &have);
+    const uint8_t wait[3] = {0x31, 0, 0};
+    const can_frame_t w = mkf(0x7E0, 3, wait);
+    OK(isotp_on_frame(&L, &w, 900)); /* N_Bs now ends at 1900, not 1000 */
+    OK(isotp_poll(&L, 1500, &(can_frame_t){0}, &have));
+    TEST_ASSERT_TRUE(isotp_tx_busy(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_TIMEOUT_BS, isotp_poll(&L, 1900, &(can_frame_t){0}, &have));
+}
+
+static void test_too_many_wait_frames(void)
+{
+    cb.wft_max = 2;
+    link_init();
+    fill(msg, 20, 1);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool have = false;
+    (void)poll_frame(0, &have);
+    const uint8_t wait[3] = {0x31, 0, 0};
+    const can_frame_t w = mkf(0x7E0, 3, wait);
+    OK(isotp_on_frame(&L, &w, 1));
+    OK(isotp_on_frame(&L, &w, 2));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_WFT_EXCEEDED, isotp_on_frame(&L, &w, 3));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&L));
+}
+
+static void test_wait_frame_limit_holds_at_the_8_bit_maximum(void)
+{
+    /* wft_max = 255: the 255 WAIT frames are tolerated and the 256th ends the send. */
+    cb.wft_max = 255;
+    link_init();
+    fill(msg, 20, 1);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool have = false;
+    (void)poll_frame(0, &have);
+    const uint8_t wait[3] = {0x31, 0, 0};
+    const can_frame_t w = mkf(0x7E0, 3, wait);
+    for (unsigned i = 0; i < 255U; i++) {
+        OK(isotp_on_frame(&L, &w, 1));
+    }
+    TEST_ASSERT_TRUE(isotp_tx_busy(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_WFT_EXCEEDED, isotp_on_frame(&L, &w, 1));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&L));
+}
+
+static void test_reserved_flow_status_aborts_send(void)
+{
+    link_init();
+    fill(msg, 20, 1);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool have = false;
+    (void)poll_frame(0, &have);
+    const uint8_t bad[3] = {0x33, 0, 0};
+    feed(3, bad, ISOTP_ERR_INVALID_FS);
+    TEST_ASSERT_FALSE(isotp_tx_busy(&L));
+}
+
+static void test_reserved_stmin_is_treated_as_127_ms(void)
+{
+    link_init();
+    fill(msg, 30, 1);
+    OK(isotp_send(&L, msg, 30, 0));
+    bool have = false;
+    (void)poll_frame(0, &have);
+    const uint8_t fc[3] = {0x30, 0, 0x80}; /* 0x80 is reserved */
+    feed(3, fc, ISOTP_OK);
+    (void)poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have); /* CF 1 at once */
+    (void)poll_frame(126, &have);
+    TEST_ASSERT_FALSE(have);
+    (void)poll_frame(127, &have);
+    TEST_ASSERT_TRUE(have); /* CF 2 after 127 ms */
+}
+
+static void test_unexpected_frames_are_ignored(void)
+{
+    link_init();
+    const uint8_t cf[8] = {0x21, 1, 2, 3, 4, 5, 6, 7}, fc[3] = {0x30, 0, 0};
+    feed(8, cf, ISOTP_OK); /* CF with no reception in progress */
+    feed(3, fc, ISOTP_OK); /* FC with no send in progress */
+    TEST_ASSERT_FALSE(isotp_rx_ready(&L));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&L));
+    bool have = true;
+    (void)poll_frame(0, &have);
+    TEST_ASSERT_FALSE(have);
+}
+
+static void test_malformed_frames_return_errors_and_change_nothing(void)
+{
+    link_init();
+    const uint8_t sf0[8] = {0x00, 1, 2, 3, 4, 5, 6, 7};       /* SF length 0 */
+    const uint8_t sf8[8] = {0x08, 1, 2, 3, 4, 5, 6, 7};       /* SF length 8: impossible on classic CAN */
+    const uint8_t sf5[3] = {0x05, 1, 2};                      /* says 5 bytes, frame holds 2 */
+    const uint8_t ff7[8] = {0x10, 0x07, 1, 2, 3, 4, 5, 6};    /* FF for 7 bytes: must be an SF */
+    const uint8_t ff0[8] = {0x10, 0x00, 1, 2, 3, 4, 5, 6};
+    const uint8_t ffs[5] = {0x10, 0x20, 1, 2, 3};             /* FF shorter than 8 bytes */
+    const uint8_t unk[8] = {0x40, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t unk2[1] = {0xF0};
+    feed(8, sf0, ISOTP_ERR_INVALID_FRAME);
+    feed(8, sf8, ISOTP_ERR_INVALID_FRAME);
+    feed(3, sf5, ISOTP_ERR_INVALID_FRAME);
+    feed(8, ff7, ISOTP_ERR_INVALID_FRAME);
+    feed(8, ff0, ISOTP_ERR_INVALID_FRAME);
+    feed(5, ffs, ISOTP_ERR_INVALID_FRAME);
+    feed(8, unk, ISOTP_ERR_INVALID_FRAME);
+    feed(1, unk2, ISOTP_ERR_INVALID_FRAME);
+    feed(0, NULL, ISOTP_ERR_INVALID_FRAME); /* no PCI byte at all */
+    can_frame_t big = mkf(0x7E0, 8, sf0);
+    big.dlc         = 9; /* not a classic CAN frame */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &big, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, L.rx_state);
+    TEST_ASSERT_FALSE(L.fc_pending);
+}
+
+static void test_frames_for_other_ids_are_ignored(void)
+{
+    link_init();
+    const uint8_t sf[2] = {0x01, 0x55};
+    can_frame_t   f     = mkf(0x123, 2, sf);
+    OK(isotp_on_frame(&L, &f, 0));
+    f = mkf(0x7E0, 2, sf);
+    f.extended = true; /* same number, wrong frame format */
+    OK(isotp_on_frame(&L, &f, 0));
+    TEST_ASSERT_FALSE(isotp_rx_ready(&L));
+    f.extended = false;
+    OK(isotp_on_frame(&L, &f, 0));
+    TEST_ASSERT_TRUE(isotp_rx_ready(&L));
+}
+
+static void test_cf_with_dlc_too_short_aborts(void)
+{
+    link_init();
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6}; /* 20 bytes */
+    const uint8_t cf[3] = {0x21, 1, 2};                   /* 7 bytes needed, 2 present */
+    feed(8, ff, ISOTP_OK);
+    feed(3, cf, ISOTP_ERR_INVALID_FRAME);
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, L.rx_state);
+}
+
+static void test_single_frame_interrupts_multi_frame_reception(void)
+{
+    link_init();
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    const uint8_t sf[3] = {0x02, 0xAA, 0xBB};
+    const uint8_t cf[8] = {0x21, 1, 2, 3, 4, 5, 6, 7};
+    feed(8, ff, ISOTP_OK);
+    bool have = false;
+    (void)poll_frame(0, &have); /* the FC for the FF goes out */
+    TEST_ASSERT_TRUE(have);
+    feed(3, sf, ISOTP_OK); /* the SF replaces the multi-frame message */
+    feed(8, cf, ISOTP_OK); /* stray CF: ignored */
+    uint16_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(2, n);
+    TEST_ASSERT_EQUAL_HEX8(0xAA, got[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xBB, got[1]);
+}
+
+static void test_message_overrun_is_reported_and_old_message_kept(void)
+{
+    link_init();
+    const uint8_t a[2] = {0x01, 0x11}, b[2] = {0x01, 0x22};
+    feed(2, a, ISOTP_OK);
+    feed(2, b, ISOTP_ERR_RX_OVERRUN);
+    uint16_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(1, n);
+    TEST_ASSERT_EQUAL_HEX8(0x11, got[0]);
+    feed(2, b, ISOTP_OK); /* free again */
+}
+
+static void test_single_frame_after_multi_frame_leaves_consistent_counters(void)
+{
+    /* Found by fuzzing: a SF used to leave rx_off at the previous message's length. */
+    link_init();
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    const uint8_t cf1[8] = {0x21, 7, 8, 9, 10, 11, 12, 13}, cf2[8] = {0x22, 14, 15, 16, 17, 18, 19, 20};
+    feed(8, ff, ISOTP_OK);
+    feed(8, cf1, ISOTP_OK);
+    feed(8, cf2, ISOTP_OK);
+    uint16_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(20, n);
+    const uint8_t sf[4] = {0x03, 0xA1, 0xA2, 0xA3};
+    feed(4, sf, ISOTP_OK);
+    TEST_ASSERT_TRUE(L.rx_off <= L.rx_len);
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(3, n);
+}
+
+static void test_receive_buffer_too_small_keeps_message(void)
+{
+    link_init();
+    uint16_t n = 0;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NO_MESSAGE, isotp_receive(&L, got, sizeof got, &n));
+    const uint8_t sf[4] = {0x03, 1, 2, 3};
+    feed(4, sf, ISOTP_OK);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_receive(&L, got, 2, &n));
+    TEST_ASSERT_TRUE(isotp_rx_ready(&L));
+    OK(isotp_receive(&L, got, 3, &n));
+    TEST_ASSERT_EQUAL_UINT16(3, n);
+}
+
+static void test_send_argument_checks(void)
+{
+    link_init();
+    fill(msg, 4095, 1); /* send(4096) must fail on the length alone, before reading any data */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send(&L, msg, 0, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send(&L, msg, 4096, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_send(&L, NULL, 5, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_send(NULL, msg, 5, 0));
+    OK(isotp_send(&L, msg, 4095, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_BUSY, isotp_send(&L, msg, 5, 0));
+    bool have = false;
+    can_frame_t f;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_poll(NULL, 0, &f, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_poll(&L, 0, NULL, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_poll(&L, 0, &f, NULL));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_on_frame(NULL, &f, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_on_frame(&L, NULL, 0));
+    uint16_t n;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive(&L, NULL, 5, &n));
+}
+
+static void test_config_validation(void)
+{
+    isotp_config_t c;
+    isotp_link_t   l;
+    uint8_t        buf[16];
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    OK(isotp_init(&l, &c, buf, sizeof buf));
+    c.rx_id = c.tx_id;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x800, 0x200)); /* 12-bit id in a standard config */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    c.extended = true;
+    OK(isotp_init(&l, &c, buf, sizeof buf));
+    c.tx_id = 0x20000000U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    c.stmin = 0x80;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    c.stmin = 0xFA;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    c.stmin = 0xF5;
+    OK(isotp_init(&l, &c, buf, sizeof buf));
+    c.n_bs_ms = 0;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    c.n_cr_ms = 0x80000000U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_init(&l, &c, NULL, 8));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_init(NULL, &c, buf, 8));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_config_default(NULL, 1, 2));
+    TEST_ASSERT_NOT_NULL(isotp_strerror((isotp_status_t)999));
+}
+
+static void test_extended_ids(void)
+{
+    ca.tx_id = cb.rx_id = 0x18DA00F1U;
+    ca.rx_id = cb.tx_id = 0x18DAF100U;
+    ca.extended = cb.extended = true;
+    start();
+    transfer_ok(0, 90, 5);
+    TEST_ASSERT_TRUE(bus.trace[0].frame.extended);
+    TEST_ASSERT_EQUAL_HEX32(0x18DA00F1U, bus.trace[0].frame.id);
+}
+
+/* 400 transfers with random sizes, directions, block sizes, STmin and padding. */
+static void test_random_transfers_all_arrive_intact(void)
+{
+    uint32_t x = 12345U;
+#define RND() (x ^= x << 13, x ^= x >> 17, x ^= x << 5, x)
+    const uint8_t stmins[] = {0, 1, 2, 10, 0xF1, 0xF5, 0xF9};
+    for (unsigned i = 0; i < 400; i++) {
+        cb.block_size = (uint8_t)(RND() % 9U);
+        ca.block_size = (uint8_t)(RND() % 9U);
+        cb.stmin = stmins[RND() % sizeof stmins];
+        ca.stmin = stmins[RND() % sizeof stmins];
+        ca.pad_enabled = cb.pad_enabled = (RND() & 1U) != 0U;
+        start();
+        const uint16_t len = (uint16_t)(1U + RND() % 600U);
+        transfer_ok(RND() & 1U, len, i);
+    }
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_single_frame_all_lengths_padded_and_unpadded);
+    RUN_TEST(test_multi_frame_all_lengths_8_to_300);
+    RUN_TEST(test_multi_frame_large_lengths_up_to_4095);
+    RUN_TEST(test_ff_length_field_encoding);
+    RUN_TEST(test_sequence_numbers_wrap_after_15);
+    RUN_TEST(test_unpadded_multi_frame_last_cf_is_short);
+    RUN_TEST(test_block_size_controls_number_of_flow_control_frames);
+    RUN_TEST(test_flow_control_frame_contents);
+    RUN_TEST(test_stmin_is_respected);
+    RUN_TEST(test_full_duplex_both_directions_at_once);
+    RUN_TEST(test_back_to_back_messages);
+    RUN_TEST(test_timestamps_wrap_around_32_bit);
+    RUN_TEST(test_timeout_waiting_for_flow_control);
+    RUN_TEST(test_timeout_waiting_for_consecutive_frame);
+    RUN_TEST(test_lost_consecutive_frame_aborts_reception);
+    RUN_TEST(test_receiver_overflow_is_reported_to_sender);
+    RUN_TEST(test_flow_control_wait_frames_then_clear_to_send);
+    RUN_TEST(test_wait_frames_restart_the_timer);
+    RUN_TEST(test_too_many_wait_frames);
+    RUN_TEST(test_wait_frame_limit_holds_at_the_8_bit_maximum);
+    RUN_TEST(test_reserved_flow_status_aborts_send);
+    RUN_TEST(test_reserved_stmin_is_treated_as_127_ms);
+    RUN_TEST(test_unexpected_frames_are_ignored);
+    RUN_TEST(test_malformed_frames_return_errors_and_change_nothing);
+    RUN_TEST(test_frames_for_other_ids_are_ignored);
+    RUN_TEST(test_cf_with_dlc_too_short_aborts);
+    RUN_TEST(test_single_frame_interrupts_multi_frame_reception);
+    RUN_TEST(test_message_overrun_is_reported_and_old_message_kept);
+    RUN_TEST(test_single_frame_after_multi_frame_leaves_consistent_counters);
+    RUN_TEST(test_receive_buffer_too_small_keeps_message);
+    RUN_TEST(test_send_argument_checks);
+    RUN_TEST(test_config_validation);
+    RUN_TEST(test_extended_ids);
+    RUN_TEST(test_random_transfers_all_arrive_intact);
+    return UNITY_END();
+}
