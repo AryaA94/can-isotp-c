@@ -37,14 +37,16 @@ Ubuntu 24.04, clang 18.1.3 (libFuzzer), started from the committed `seeds/` with
 | `fuzz_signal` | 5,000,000 | 98 | 236 | 0 |
 | `fuzz_dbc` | 5,000,000 | 210 | 1065 | 0 (after the harness fix below) |
 | `fuzz_log` | 5,000,000 | 67 | 181 | 0 |
-| `fuzz_isotp` | 5,000,000 | 238 | 1516 | 0 |
+| `fuzz_isotp` | 5,000,000 | 219 | 1424 | 0 |
 | `fuzz_isotp_bus` | 5,000,000 | 154 | 704 | 0 |
 
 All five targets were run again after CAN FD support was added to ISO-TP (the frame type grew from 16 to 72 bytes
 and the ISO-TP targets now pick a frame size, send CAN FD frames of every legal length, and flag or length
 combinations that are not legal). New seeds in `seeds/isotp` and `seeds/isotp_bus` cover CAN FD receive, escape
 single frames, block-wise sending and mixed frame sizes. On this run `fuzz_dbc` first aborted, and was run again after
-the fix described under Findings.
+the fix described under Findings. The two ISO-TP rows were run once more after the 32-bit length escape was added
+(longer messages, so the numbers changed again); `fuzz_isotp_bus` first stopped on its own time bound and was run
+again after the harness fix under Findings.
 
 ## Findings
 
@@ -63,6 +65,12 @@ stale internal state. Fixed in `rx_single_frame`; the regression test
 reported a load of 165 as a `bool` in `can_frame_validate`. The library was not at fault; the harness now sets
 `fd = false`, and `fuzz_dbc` then ran 5,000,000 executions with no report. The lesson for callers is the same: a
 `can_frame_t` must be zeroed or have `fd` set.
+
+**The bus fuzzer stopped once after the 32-bit length escape was added, because its time bound was too tight.**
+With messages of up to 5,000 bytes, a damaged flow-control frame can set STmin to 90 ms; the sender then correctly
+waits 90 ms before each of about 680 consecutive frames, which is longer than the 60-second bound the harness
+allowed (set when messages were at most 700 bytes). The library behaved correctly. The bound is now derived from the
+worst case (715 frames at 127 ms, about 91 s) with margin: 150 s.
 
 **Two other first-run failures were mistakes in my own harnesses, not bugs in the library**, and the
 harnesses were corrected:
