@@ -1,0 +1,20 @@
+# Static analysis for first-party C. Run via scripts/run_static_analysis.sh.
+# Disabled checks, and why:
+#  - easily-swappable-parameters: noisy on (start, length) style signatures
+#  - include-cleaner: tool-version dependent
+#  - DeprecatedOrUnsafeBufferHandling: wants Annex K memset_s/memcpy_s (not portable)
+#  - cert-err33-c: demands checking every printf/fputs return value in a CLI
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  misc-*,
+  performance-*,
+  portability-*,
+  -bugprone-easily-swappable-parameters,
+  -misc-include-cleaner,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  -cert-err33-c
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(libcan|tools/candecode)/.*'

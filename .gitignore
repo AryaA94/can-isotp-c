@@ -1,0 +1,12 @@
+build*/
+cmake-build-*/
+*.o
+*.a
+*.profraw
+.venv/
+__pycache__/
+*.pyc
+fuzz/corpus_work/
+fuzz/crashes/
+.cache/
+compile_commands.json
