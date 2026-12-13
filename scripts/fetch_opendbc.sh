@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download the public comma.ai "opendbc" DBC files (MIT licensed) at one pinned commit and verify
+# Download the public commaai/opendbc DBC files (MIT licensed) at one pinned commit and verify
 # every file against the SHA-256 manifest scripts/opendbc.sha256. Nothing is committed to this repo:
 # the files go to data/opendbc/ (git-ignored).
 #
