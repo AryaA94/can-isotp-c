@@ -1,0 +1,215 @@
+/*
+ * libFuzzer target for the ISO-TP link and the UDS ECU. The input is a small header
+ * (link configuration) followed by a stream of operations: feed a received frame,
+ * poll for a frame to transmit, start a send, read a received message, run the UDS
+ * ECU, and move the clock. Frames are fully random: bad PCI, short dlc, wrong ids,
+ * out-of-range lengths and flow-control values all occur.
+ *
+ * Invariants checked after every operation (abort() on violation):
+ *   - the link's private state is internally consistent (offsets inside lengths and buffers);
+ *   - isotp_tx_busy()/isotp_rx_ready() agree with the state fields;
+ *   - every frame the link transmits is well formed: id, dlc 1..8, a valid PCI header
+ *     whose length fields fit the frame, padded to 8 when padding is on;
+ *   - isotp_receive() on success returns at most `cap` bytes and frees the buffer, and on
+ *     failure leaves the message waiting;
+ *   - a successful isotp_send() makes the link busy, and a send while busy returns BUSY;
+ *   - the UDS ECU's reply always starts with 0x62 or 0x7F.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "libcan/uds.h"
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "CHECK failed: %s:%d: %s\n", __FILE__, __LINE__, #c); abort(); } } while (0)
+
+typedef struct {
+    const uint8_t *p;
+    size_t         left;
+} reader_t;
+
+static uint8_t rd8(reader_t *r)
+{
+    if (r->left == 0U) {
+        return 0;
+    }
+    r->left--;
+    return *r->p++;
+}
+
+static uint16_t rd16(reader_t *r)
+{
+    const uint16_t hi = rd8(r);
+    return (uint16_t)((hi << 8) | rd8(r));
+}
+
+static uint8_t       sendbuf[ISOTP_MAX_MESSAGE];
+static uint8_t       rxbuf[ISOTP_MAX_MESSAGE];
+static uint8_t       outbuf[ISOTP_MAX_MESSAGE + 1U];
+static uint8_t       ecu_req[ISOTP_MAX_MESSAGE], ecu_resp[ISOTP_MAX_MESSAGE];
+static const uint8_t did_a[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+static const uint8_t did_b[1]  = {0x55};
+static const uds_did_t dids[2] = {{.did = 0xF190U, .data = did_a, .len = sizeof did_a}, {.did = 0xF186U, .data = did_b, .len = sizeof did_b}};
+
+static void check_state(const isotp_link_t *l)
+{
+    CHECK((unsigned)l->tx_state <= (unsigned)ISOTP_TX_SEND_CF);
+    CHECK((unsigned)l->rx_state <= (unsigned)ISOTP_RX_COMPLETE);
+    CHECK(isotp_tx_busy(l) == (l->tx_state != ISOTP_TX_IDLE));
+    CHECK(isotp_rx_ready(l) == (l->rx_state == ISOTP_RX_COMPLETE));
+    CHECK(l->rx_cap >= 1U && l->rx_cap <= ISOTP_MAX_MESSAGE);
+    CHECK(l->rx_len <= l->rx_cap);
+    CHECK(l->rx_off <= l->rx_len);
+    if (l->tx_state != ISOTP_TX_IDLE) {
+        CHECK(l->tx_len >= 1U && l->tx_len <= ISOTP_MAX_MESSAGE);
+        CHECK(l->tx_off <= l->tx_len);
+    }
+    CHECK(l->tx_sn <= 15U && l->rx_sn <= 15U);
+}
+
+static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
+{
+    CHECK(f->id == l->cfg.tx_id);
+    CHECK(f->extended == l->cfg.extended);
+    CHECK(f->dlc >= 1U && f->dlc <= 8U);
+    CHECK(can_frame_validate(f) == CAN_OK);
+    if (l->cfg.pad_enabled) {
+        CHECK(f->dlc == 8U);
+    }
+    const unsigned type = (unsigned)(f->data[0] >> 4);
+    switch (type) {
+    case 0: { /* single frame */
+        const unsigned n = f->data[0] & 0xFU;
+        CHECK(n >= 1U && n <= 7U && f->dlc >= 1U + n);
+        break;
+    }
+    case 1: { /* first frame */
+        const unsigned n = (unsigned)(((f->data[0] & 0xFU) << 8) | f->data[1]);
+        CHECK(n >= 8U && n <= ISOTP_MAX_MESSAGE && f->dlc == 8U);
+        break;
+    }
+    case 2: /* consecutive frame: at least one data byte */
+        CHECK(f->dlc >= 2U);
+        break;
+    case 3: /* flow control: status 0..2 */
+        CHECK((f->data[0] & 0xFU) <= 2U && f->dlc >= 3U);
+        break;
+    default:
+        abort();
+    }
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    reader_t r = {data, size};
+
+    isotp_config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    const uint8_t flags = rd8(&r);
+    cfg.extended        = (flags & 1U) != 0U;
+    cfg.pad_enabled     = (flags & 2U) != 0U;
+    cfg.tx_id           = cfg.extended ? 0x18DA00F1U : 0x7E8U;
+    cfg.rx_id           = cfg.extended ? 0x18DAF100U : 0x7E0U;
+    cfg.block_size      = rd8(&r);
+    cfg.stmin           = rd8(&r);
+    cfg.n_bs_ms         = 1U + rd8(&r); /* short timers so timeouts are reachable */
+    cfg.n_cr_ms         = 1U + rd8(&r);
+    cfg.wft_max         = rd8(&r) & 0x0FU;
+    cfg.pad_byte        = rd8(&r);
+    const uint16_t cap  = (uint16_t)(rd16(&r) % (ISOTP_MAX_MESSAGE + 1U));
+
+    isotp_link_t link;
+    if (isotp_init(&link, &cfg, rxbuf, cap) != ISOTP_OK) {
+        return 0; /* rejected configurations are fine: the point is that they are rejected */
+    }
+    uds_ecu_t ecu;
+    CHECK(uds_ecu_init(&ecu, dids, 2, ecu_req, ISOTP_MAX_MESSAGE, ecu_resp, ISOTP_MAX_MESSAGE) ==
+          UDS_OK);
+    for (unsigned i = 0; i < sizeof sendbuf; i++) {
+        sendbuf[i] = (uint8_t)(i * 13U + 7U);
+    }
+    check_state(&link);
+
+    uint32_t now = rd8(&r) == 0U ? 0xFFFFFFF0U : 0U; /* sometimes start right before the wrap */
+    for (unsigned step = 0; step < 400U && r.left > 0U; step++) {
+        const uint8_t op = rd8(&r) % 7U;
+        switch (op) {
+        case 0: { /* receive a frame */
+            can_frame_t f;
+            memset(&f, 0, sizeof f);
+            const uint8_t sel = rd8(&r);
+            f.id              = (sel & 1U) ? link.cfg.rx_id : (uint32_t)rd8(&r);
+            f.extended        = ((sel & 2U) != 0U) ? !link.cfg.extended : link.cfg.extended;
+            if ((sel & 4U) != 0U) {
+                f.extended = link.cfg.extended; /* mostly the right format */
+                f.id       = link.cfg.rx_id;
+            }
+            f.dlc = (uint8_t)(rd8(&r) % 11U); /* includes 0 and 9, 10 */
+            for (unsigned k = 0; k < 8U; k++) {
+                f.data[k] = rd8(&r);
+            }
+            const can_frame_t before = f;
+            (void)isotp_on_frame(&link, &f, now);
+            CHECK(memcmp(&f, &before, sizeof f) == 0); /* the frame is input only */
+            break;
+        }
+        case 1: { /* poll */
+            can_frame_t f;
+            memset(&f, 0, sizeof f);
+            bool have = true;
+            const isotp_status_t st = isotp_poll(&link, now, &f, &have);
+            if (st == ISOTP_OK && have) {
+                check_tx_frame(&link, &f);
+            } else {
+                CHECK(!have);
+            }
+            break;
+        }
+        case 2: { /* start a send */
+            const uint16_t len = rd16(&r) % (ISOTP_MAX_MESSAGE + 3U); /* includes 0 and > 4095 */
+            const bool     was = isotp_tx_busy(&link);
+            const isotp_status_t st = isotp_send(&link, sendbuf, len, now);
+            if (len == 0U || len > ISOTP_MAX_MESSAGE) {
+                CHECK(st == ISOTP_ERR_INVALID_LENGTH); /* argument errors come before BUSY */
+                CHECK(isotp_tx_busy(&link) == was);
+            } else if (was) {
+                CHECK(st == ISOTP_ERR_BUSY);
+            } else {
+                CHECK(st == ISOTP_OK && isotp_tx_busy(&link));
+            }
+            break;
+        }
+        case 3: { /* read a message */
+            const uint16_t ocap = (uint16_t)(rd16(&r) % (ISOTP_MAX_MESSAGE + 1U));
+            uint16_t       len  = 0xBEEFU;
+            const bool     had  = isotp_rx_ready(&link);
+            const isotp_status_t st = isotp_receive(&link, outbuf, ocap, &len);
+            if (st == ISOTP_OK) {
+                CHECK(had && len >= 1U && len <= ocap && !isotp_rx_ready(&link));
+            } else {
+                CHECK(isotp_rx_ready(&link) == had); /* nothing consumed on failure */
+                CHECK(len == 0xBEEFU);
+            }
+            break;
+        }
+        case 4: { /* UDS ECU */
+            bool handled = false;
+            const uds_status_t st = uds_ecu_service(&ecu, &link, now, &handled);
+            if (handled) {
+                CHECK(st == UDS_OK && isotp_tx_busy(&link));
+                CHECK(ecu_resp[0] == 0x62U || ecu_resp[0] == 0x7FU);
+            }
+            break;
+        }
+        case 5: /* small time step */
+            now += rd8(&r);
+            break;
+        default: /* large time step, may cross the 32-bit wrap */
+            now += (uint32_t)rd16(&r) * 257U;
+            break;
+        }
+        check_state(&link);
+    }
+    return 0;
+}
