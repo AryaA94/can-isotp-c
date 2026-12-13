@@ -1,0 +1,127 @@
+/**
+ * @file isotp.h
+ * @brief ISO-TP (ISO 15765-2 style) transport for classic CAN: single-frame and
+ *        multi-frame segmentation / reassembly with flow control.
+ *
+ * Scope: classic CAN (8-byte frames), normal addressing (one CAN id per
+ * direction), messages of 1..4095 bytes. Not implemented: CAN FD, extended or
+ * mixed addressing, the 32-bit length escape, and the N_As / N_Ar bus-level
+ * confirmation timers. Written from public descriptions of the protocol, not
+ * from the (paid) standard text. Cross-checked against the python-can-isotp
+ * library (scripts/crosscheck_isotp.py); not tested on real hardware or against
+ * a commercial diagnostic stack.
+ *
+ * Same style as can.h: no dynamic allocation, no recursion, every function
+ * returns a status code. The link is driven by the caller:
+ *   - isotp_on_frame(): feed every received CAN frame
+ *   - isotp_poll():     ask for the next frame to transmit and run timers
+ * Time is a free-running 32-bit millisecond counter supplied by the caller
+ * (wrap-around safe).
+ */
+#ifndef LIBCAN_ISOTP_H
+#define LIBCAN_ISOTP_H
+
+#include "libcan/can.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ISOTP_MAX_MESSAGE 4095U /**< largest message with the 12-bit length field */
+#define ISOTP_SF_MAX_DATA 7U    /**< largest single-frame payload on classic CAN */
+
+typedef enum {
+    ISOTP_OK = 0,
+    ISOTP_ERR_NULL_ARG,
+    ISOTP_ERR_INVALID_CONFIG,
+    ISOTP_ERR_BUSY,            /**< isotp_send() while a send is in progress */
+    ISOTP_ERR_INVALID_LENGTH,  /**< message length 0 or > 4095, or output buffer too small */
+    ISOTP_ERR_INVALID_FRAME,   /**< malformed frame: bad PCI, dlc too short, bad length field */
+    ISOTP_ERR_WRONG_SN,        /**< consecutive frame out of sequence; reception aborted */
+    ISOTP_ERR_TIMEOUT_BS,      /**< sender: no flow control frame in time; send aborted */
+    ISOTP_ERR_TIMEOUT_CR,      /**< receiver: no consecutive frame in time; reception aborted */
+    ISOTP_ERR_RX_OVERFLOW,     /**< incoming message larger than our buffer (we sent FC overflow) */
+    ISOTP_ERR_RX_OVERRUN,      /**< a message arrived while the previous one was not yet read */
+    ISOTP_ERR_PEER_OVERFLOW,   /**< peer answered our first frame with FC overflow; send aborted */
+    ISOTP_ERR_WFT_EXCEEDED,    /**< peer sent too many consecutive FC wait frames; send aborted */
+    ISOTP_ERR_INVALID_FS,      /**< FC with a reserved flow status; send aborted */
+    ISOTP_ERR_NO_MESSAGE       /**< isotp_receive() with nothing to read */
+} isotp_status_t;
+
+typedef struct {
+    uint32_t tx_id;       /**< CAN id we transmit on */
+    uint32_t rx_id;       /**< CAN id we listen on (must differ from tx_id) */
+    bool     extended;    /**< both ids are 29-bit */
+    uint8_t  block_size;  /**< BS we advertise in our FC frames (0 = send everything) */
+    uint8_t  stmin;       /**< STmin we advertise: 0..0x7F ms, or 0xF1..0xF9 = 100..900 us */
+    uint32_t n_bs_ms;     /**< sender: max wait for a FC frame */
+    uint32_t n_cr_ms;     /**< receiver: max wait between consecutive frames */
+    uint8_t  wft_max;     /**< sender: max consecutive FC "wait" frames tolerated */
+    bool     pad_enabled; /**< pad every frame to 8 bytes with pad_byte */
+    uint8_t  pad_byte;
+} isotp_config_t;
+
+typedef enum { ISOTP_TX_IDLE = 0, ISOTP_TX_SEND_SF, ISOTP_TX_SEND_FF, ISOTP_TX_WAIT_FC,
+               ISOTP_TX_SEND_CF } isotp_tx_state_t;
+typedef enum { ISOTP_RX_IDLE = 0, ISOTP_RX_RECEIVING, ISOTP_RX_COMPLETE } isotp_rx_state_t;
+
+/** Link state. Fields after `cfg` are private: use the functions below. */
+typedef struct {
+    isotp_config_t   cfg;
+    isotp_tx_state_t tx_state;
+    const uint8_t   *tx_data;  /**< caller's buffer, must stay valid until the send ends */
+    uint16_t         tx_len, tx_off;
+    uint8_t          tx_sn, tx_bs, tx_bs_left, tx_stmin_ms, tx_wft;
+    uint32_t         tx_deadline, tx_next_cf;
+    isotp_rx_state_t rx_state;
+    uint8_t         *rx_buf;
+    uint16_t         rx_cap, rx_len, rx_off;
+    uint8_t          rx_sn, rx_block;
+    uint32_t         rx_deadline;
+    bool             fc_pending;
+    uint8_t          fc_status;
+} isotp_link_t;
+
+const char *isotp_strerror(isotp_status_t status);
+
+/** Fill `cfg` with defaults: BS 0, STmin 0, N_Bs = N_Cr = 1000 ms, WFTmax 10, padding with 0xCC. */
+isotp_status_t isotp_config_default(isotp_config_t *cfg, uint32_t tx_id, uint32_t rx_id);
+
+/** Validate cfg and bind the receive buffer (rx_cap bytes, 1..4095 usable). */
+isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t *rx_buf,
+                          uint16_t rx_cap);
+
+/**
+ * Start sending a message of 1..4095 bytes. The data is NOT copied: keep the buffer
+ * valid and unchanged until isotp_tx_busy() is false. Errors: NULL_ARG, INVALID_LENGTH, BUSY,
+ * checked in that order (a bad length is reported even while a send is in progress).
+ */
+isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint16_t len, uint32_t now_ms);
+
+/**
+ * Feed one received CAN frame. Frames for other ids are ignored (returns ISOTP_OK).
+ * Protocol violations abort the affected transfer and return the matching error.
+ */
+isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms);
+
+/**
+ * Run timers and fetch the next frame to transmit, if any (*have_frame tells).
+ * At most one frame per call. Timeouts are reported through the return value
+ * (TIMEOUT_BS / TIMEOUT_CR); the affected transfer is aborted.
+ */
+isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame);
+
+/** Copy a completed message into `out` and free the receive buffer. */
+isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint16_t out_cap, uint16_t *len);
+
+/** True while a message is being sent. */
+bool isotp_tx_busy(const isotp_link_t *link);
+
+/** True if a complete message is waiting to be read. */
+bool isotp_rx_ready(const isotp_link_t *link);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LIBCAN_ISOTP_H */
