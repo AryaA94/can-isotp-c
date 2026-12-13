@@ -16,11 +16,12 @@
 #include "loopback.h"
 
 #define MAX_REQ 255U
+#define MAX_REPLY 4095U /* the simulated UDS server caps a reply at 4095 bytes */
 
 static sim_bus_t bus;
-static uint8_t   tester_rx[ISOTP_MAX_MESSAGE], ecu_link_rx[MAX_REQ];
-static uint8_t   ecu_req[MAX_REQ], ecu_resp[ISOTP_MAX_MESSAGE];
-static uint8_t   reply[ISOTP_MAX_MESSAGE], request[MAX_REQ];
+static uint8_t   tester_rx[MAX_REPLY], ecu_link_rx[MAX_REQ];
+static uint8_t   ecu_req[MAX_REQ], ecu_resp[MAX_REPLY];
+static uint8_t   reply[MAX_REPLY], request[MAX_REQ];
 
 static const uint8_t VIN[17]    = {'T', 'E', 'S', 'T', 'V', 'I', 'N', '0', '0',
                                    '0', '0', '0', '0', '0', '0', '0', '1'};
@@ -126,8 +127,15 @@ static void annotate(const can_frame_t *f, char *kind, size_t kn, char *note, si
         break;
     case 1:
         (void)snprintf(kind, kn, "FF");
-        (void)snprintf(note, nn, "first frame, message length %u", ((f->data[0] & 0xFU) << 8) | f->data[1]);
-        payload = &f->data[2];
+        if ((f->data[0] & 0xFU) == 0U && f->data[1] == 0U) { /* 32-bit length escape */
+            (void)snprintf(note, nn, "first frame, message length %lu (32-bit length)",
+                           ((unsigned long)f->data[2] << 24) | ((unsigned long)f->data[3] << 16) |
+                               ((unsigned long)f->data[4] << 8) | (unsigned long)f->data[5]);
+            payload = &f->data[6];
+        } else {
+            (void)snprintf(note, nn, "first frame, message length %u", ((f->data[0] & 0xFU) << 8) | f->data[1]);
+            payload = &f->data[2];
+        }
         break;
     case 2:
         (void)snprintf(kind, kn, "CF");
@@ -234,20 +242,20 @@ int main(int argc, char **argv)
         }
         done = sim_quiet(&bus) && !isotp_rx_ready(&bus.node[1]);
     }
-    uint16_t reply_len = 0;
+    uint32_t reply_len = 0;
     if (!done || bus.n_err[0] != 0U || bus.n_err[1] != 0U ||
         isotp_receive(&bus.node[0], reply, sizeof reply, &reply_len) != ISOTP_OK) {
         fputs("isotp_trace: the exchange did not complete\n", stderr);
         return 1;
     }
 
-    static char hexbuf[3U * ISOTP_MAX_MESSAGE + 8U];
+    static char hexbuf[3U * MAX_REPLY + 8U];
     if (json) {
         hex_string(request, (size_t)req_len, hexbuf, sizeof hexbuf, "");
         printf("{\"request\":\"%s\",", hexbuf);
         hex_string(reply, reply_len, hexbuf, sizeof hexbuf, "");
         printf("\"response\":\"%s\",\"response_len\":%u,\"positive\":%s,\"ticks\":%u,\"frames\":[",
-               hexbuf, reply_len, reply[0] == 0x62U ? "true" : "false", (unsigned)bus.now);
+               hexbuf, (unsigned)reply_len, reply[0] == 0x62U ? "true" : "false", (unsigned)bus.now);
         for (unsigned i = 0; i < bus.n_trace; i++) {
             const sim_trace_t *tr = &bus.trace[i];
             char kind[8], note[160], h[3U * CAN_FD_MAX_DLC + 1U];
@@ -272,7 +280,7 @@ int main(int argc, char **argv)
         printf("%6u  %-6s %03X  %-3u %-23s %s: %s\n", (unsigned)tr->t_ms,
                tr->from == 0U ? "tester" : "ecu", (unsigned)tr->frame.id, tr->frame.dlc, h, kind, note);
     }
-    printf("\nreply (%u bytes): ", reply_len);
+    printf("\nreply (%u bytes): ", (unsigned)reply_len);
     hex_string(reply, reply_len > 24U ? 24U : reply_len, hexbuf, sizeof hexbuf, " ");
     printf("%s%s\n", hexbuf, reply_len > 24U ? " ..." : "");
     if (reply[0] == 0x62U) {

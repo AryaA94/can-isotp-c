@@ -19,10 +19,11 @@
 
 #include "libcan/isotp.h"
 
-#define LINE_MAX_LEN 9000U
+#define PEER_MAX_MESSAGE 20000U /* longest message this tool handles (above 4095: 32-bit length escape) */
+#define LINE_MAX_LEN (2U * PEER_MAX_MESSAGE + 64U)
 
 static isotp_link_t link_state;
-static uint8_t      rx_storage[ISOTP_MAX_MESSAGE], tx_storage[ISOTP_MAX_MESSAGE], out_storage[ISOTP_MAX_MESSAGE];
+static uint8_t      rx_storage[PEER_MAX_MESSAGE], tx_storage[PEER_MAX_MESSAGE], out_storage[PEER_MAX_MESSAGE];
 static bool         ready;
 
 static int hexval(char c)
@@ -89,7 +90,7 @@ int main(void)
             unsigned long txid, rxid, bs, stmin, pad, cap, dl = ISOTP_DL_CLASSIC;
             if (parse_num(tok[1], 16, 0x1FFFFFFFUL, &txid) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &rxid) ||
                 parse_num(tok[3], 10, 255, &bs) || parse_num(tok[4], 10, 255, &stmin) ||
-                parse_num(tok[5], 10, 1, &pad) || parse_num(tok[6], 10, ISOTP_MAX_MESSAGE, &cap) ||
+                parse_num(tok[5], 10, 1, &pad) || parse_num(tok[6], 10, PEER_MAX_MESSAGE, &cap) ||
                 (nt == 8 && parse_num(tok[7], 10, CAN_FD_MAX_DLC, &dl))) {
                 puts("ERR usage");
             } else {
@@ -100,7 +101,7 @@ int main(void)
                     cfg.stmin       = (uint8_t)stmin;
                     cfg.pad_enabled = pad != 0UL;
                     cfg.tx_dl       = (uint8_t)dl;
-                    st = isotp_init(&link_state, &cfg, rx_storage, (uint16_t)cap);
+                    st = isotp_init(&link_state, &cfg, rx_storage, (uint32_t)cap);
                 }
                 ready = st == ISOTP_OK;
                 reply_status(st);
@@ -112,7 +113,7 @@ int main(void)
             if (n < 0) {
                 puts("ERR usage");
             } else {
-                reply_status(isotp_send(&link_state, tx_storage, (uint16_t)n, 0));
+                reply_status(isotp_send(&link_state, tx_storage, (uint32_t)n, 0));
             }
         } else if (strcmp(cmd, "FRAME") == 0 && (nt == 4 || nt == 5)) {
             unsigned long now, id, fd = 2UL;
@@ -148,7 +149,7 @@ int main(void)
                 }
             }
         } else if (strcmp(cmd, "RECV") == 0 && nt == 1) {
-            uint16_t n = 0;
+            uint32_t n = 0;
             if (isotp_receive(&link_state, out_storage, sizeof out_storage, &n) == ISOTP_OK) {
                 fputs("MSG ", stdout);
                 print_hex(out_storage, n);

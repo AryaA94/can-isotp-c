@@ -29,6 +29,7 @@ import isotp.tools
 
 ROOT = Path(__file__).resolve().parent.parent
 C_ID, PY_ID = 0x7E0, 0x7E8  # libcan transmits on C_ID; the Python side transmits on PY_ID
+RX_CAP = 20000  # receive buffer on both sides; above 4095 bytes the first frame uses the 32-bit length escape
 
 
 class VirtualClock:
@@ -86,7 +87,8 @@ def py_params(bs, stmin, pad, dl=8):
     CAN FD frames are rounded up to a legal length and never shorter than 8 bytes."""
     params = {"blocksize": bs, "stmin": stmin, "tx_padding": 0xCC if pad else None,
               "rx_flowcontrol_timeout": 1000, "rx_consecutive_frame_timeout": 1000,
-              "wftmax": 10, "tx_data_length": dl, "can_fd": dl > 8, "blocking_send": False}
+              "wftmax": 10, "tx_data_length": dl, "can_fd": dl > 8, "blocking_send": False,
+              "max_frame_size": RX_CAP}
     if dl > 8 and pad:
         params["tx_data_min_length"] = 8
     return params
@@ -103,12 +105,12 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, max_ticks=40000):
     hexdata = data.hex().upper()
     if direction == "c_to_py":
         # libcan sends; the Python side receives and advertises (bs, stmin)
-        assert peer.cmd(f"INIT {C_ID:X} {PY_ID:X} 0 0 {int(pad)} 4095 {dl}") == "OK"
+        assert peer.cmd(f"INIT {C_ID:X} {PY_ID:X} 0 0 {int(pad)} {RX_CAP} {dl}") == "OK"
         py = PyNode(py_params(bs, stmin, pad, dl))
         assert peer.cmd(f"SEND {hexdata}") == "OK"
     else:
         # Python sends; libcan receives and advertises (bs, stmin)
-        assert peer.cmd(f"INIT {C_ID:X} {PY_ID:X} {bs} {stmin} {int(pad)} 4095 {dl}") == "OK"
+        assert peer.cmd(f"INIT {C_ID:X} {PY_ID:X} {bs} {stmin} {int(pad)} {RX_CAP} {dl}") == "OK"
         py = PyNode(py_params(0, 0, pad, dl))
         py.layer.send(bytearray(data))
     to_c, to_py, timeline, received = [], [], [], None
@@ -195,14 +197,15 @@ def main():
     rng = random.Random(args.seed)
     lengths = [1, 2, 6, 7, 8, 9, 13, 14, 15, 20, 62, 63, 100, 255, 1000, 4095]
     lengths += [rng.randint(8, 4095) for _ in range(4 if args.quick else 12)]
+    long_lengths = [4096, 4097, 6000] if not args.quick else [4096]  # 32-bit length escape
     if args.quick:
         lengths = [1, 7, 8, 20, 100, 4095] + lengths[-4:]
     combos = [(n, bs, stmin, pad, 8) for n, bs, stmin, pad in
-              itertools.product(lengths, [0, 1, 3, 8], [0, 3, 0xF1], [False, True])]
+              itertools.product(lengths + long_lengths, [0, 1, 3, 8], [0, 3, 0xF1], [False, True])]
     # CAN FD: every frame size, the lengths where the frame layout changes, both padding settings
     for dl in (12, 16, 20, 24, 32, 48, 64):
         edges = [dl - 3, dl - 2, dl - 1, dl, dl + 1, 2 * dl - 3, 2 * dl - 2, 2 * dl - 1, 2 * dl]
-        fd_lengths = sorted(set(lengths[:: 2 if args.quick else 1] + edges))
+        fd_lengths = sorted(set(lengths[:: 2 if args.quick else 1] + edges + long_lengths))
         combos += [(n, bs, stmin, pad, dl) for n, bs, stmin, pad in
                    itertools.product(fd_lengths, [0, 3], [0, 0xF1], [False, True])]
 

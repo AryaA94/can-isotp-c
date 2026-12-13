@@ -23,6 +23,9 @@
 
 #include "libcan/uds.h"
 
+#define FUZZ_MAX 8192U /* messages up to this length; above 4095 the first frame uses the 32-bit escape */
+#define UDS_MAX 4095U  /* the simulated UDS server caps a reply at 4095 bytes */
+
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "CHECK failed: %s:%d: %s\n", __FILE__, __LINE__, #c); abort(); } } while (0)
 
 typedef struct {
@@ -45,10 +48,10 @@ static uint16_t rd16(reader_t *r)
     return (uint16_t)((hi << 8) | rd8(r));
 }
 
-static uint8_t       sendbuf[ISOTP_MAX_MESSAGE];
-static uint8_t       rxbuf[ISOTP_MAX_MESSAGE];
-static uint8_t       outbuf[ISOTP_MAX_MESSAGE + 1U];
-static uint8_t       ecu_req[ISOTP_MAX_MESSAGE], ecu_resp[ISOTP_MAX_MESSAGE];
+static uint8_t       sendbuf[FUZZ_MAX];
+static uint8_t       rxbuf[FUZZ_MAX];
+static uint8_t       outbuf[FUZZ_MAX + 1U];
+static uint8_t       ecu_req[FUZZ_MAX], ecu_resp[UDS_MAX];
 static const uint8_t did_a[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
 static const uint8_t did_b[1]  = {0x55};
 static const uds_did_t dids[2] = {{.did = 0xF190U, .data = did_a, .len = sizeof did_a}, {.did = 0xF186U, .data = did_b, .len = sizeof did_b}};
@@ -59,11 +62,11 @@ static void check_state(const isotp_link_t *l)
     CHECK((unsigned)l->rx_state <= (unsigned)ISOTP_RX_COMPLETE);
     CHECK(isotp_tx_busy(l) == (l->tx_state != ISOTP_TX_IDLE));
     CHECK(isotp_rx_ready(l) == (l->rx_state == ISOTP_RX_COMPLETE));
-    CHECK(l->rx_cap >= 1U && l->rx_cap <= ISOTP_MAX_MESSAGE);
+    CHECK(l->rx_cap >= 1U && l->rx_cap <= FUZZ_MAX);
     CHECK(l->rx_len <= l->rx_cap);
     CHECK(l->rx_off <= l->rx_len);
     if (l->tx_state != ISOTP_TX_IDLE) {
-        CHECK(l->tx_len >= 1U && l->tx_len <= ISOTP_MAX_MESSAGE);
+        CHECK(l->tx_len >= 1U && l->tx_len <= FUZZ_MAX);
         CHECK(l->tx_off <= l->tx_len);
     }
     CHECK(l->tx_sn <= 15U && l->rx_sn <= 15U);
@@ -102,8 +105,13 @@ static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
         break;
     }
     case 1: { /* first frame: fills the frame, and the message would not have fitted a single frame */
-        const unsigned n = (unsigned)(((f->data[0] & 0xFU) << 8) | f->data[1]);
-        CHECK(n > sf_cap(dl) && n <= ISOTP_MAX_MESSAGE && f->dlc == dl);
+        unsigned n = (unsigned)(((f->data[0] & 0xFU) << 8) | f->data[1]);
+        if (n == 0U) { /* 32-bit length escape: only for lengths above 4095 */
+            n = ((unsigned)f->data[2] << 24) | ((unsigned)f->data[3] << 16) | ((unsigned)f->data[4] << 8) |
+                f->data[5];
+            CHECK(n > 4095U && n == l->tx_len);
+        }
+        CHECK(n > sf_cap(dl) && n <= FUZZ_MAX && f->dlc == dl);
         break;
     }
     case 2: /* consecutive frame: at least one data byte */
@@ -135,14 +143,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.n_cr_ms         = 1U + rd8(&r);
     cfg.wft_max         = rd8(&r) & 0x0FU;
     cfg.pad_byte        = rd8(&r);
-    const uint16_t cap  = (uint16_t)(rd16(&r) % (ISOTP_MAX_MESSAGE + 1U));
+    const uint16_t cap  = (uint16_t)(rd16(&r) % (FUZZ_MAX + 1U));
 
     isotp_link_t link;
     if (isotp_init(&link, &cfg, rxbuf, cap) != ISOTP_OK) {
         return 0; /* rejected configurations are fine: the point is that they are rejected */
     }
     uds_ecu_t ecu;
-    CHECK(uds_ecu_init(&ecu, dids, 2, ecu_req, ISOTP_MAX_MESSAGE, ecu_resp, ISOTP_MAX_MESSAGE) ==
+    CHECK(uds_ecu_init(&ecu, dids, 2, ecu_req, FUZZ_MAX, ecu_resp, UDS_MAX) ==
           UDS_OK);
     for (unsigned i = 0; i < sizeof sendbuf; i++) {
         sendbuf[i] = (uint8_t)(i * 13U + 7U);
@@ -195,10 +203,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         }
         case 2: { /* start a send */
-            const uint16_t len = rd16(&r) % (ISOTP_MAX_MESSAGE + 3U); /* includes 0 and > 4095 */
+            const uint16_t len = rd16(&r) % (FUZZ_MAX + 1U); /* includes 0, and lengths above 4095 */
             const bool     was = isotp_tx_busy(&link);
             const isotp_status_t st = isotp_send(&link, sendbuf, len, now);
-            if (len == 0U || len > ISOTP_MAX_MESSAGE) {
+            if (len == 0U) {
                 CHECK(st == ISOTP_ERR_INVALID_LENGTH); /* argument errors come before BUSY */
                 CHECK(isotp_tx_busy(&link) == was);
             } else if (was) {
@@ -209,8 +217,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         }
         case 3: { /* read a message */
-            const uint16_t ocap = (uint16_t)(rd16(&r) % (ISOTP_MAX_MESSAGE + 1U));
-            uint16_t       len  = 0xBEEFU;
+            const uint16_t ocap = (uint16_t)(rd16(&r) % (FUZZ_MAX + 1U));
+            uint32_t       len  = 0xBEEFU;
             const bool     had  = isotp_rx_ready(&link);
             const isotp_status_t st = isotp_receive(&link, outbuf, ocap, &len);
             if (st == ISOTP_OK) {

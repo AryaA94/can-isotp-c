@@ -135,7 +135,7 @@ static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b)
         bus_tick(&a, &b, t);
         ++t;
     }
-    uint16_t n = 0U;
+    uint32_t n = 0U;
     check("isotp message arrives",
           isotp_rx_ready(&b) && isotp_receive(&b, got, sizeof got, &n) == ISOTP_OK &&
               n == MSG_LEN && memcmp(got, msg, MSG_LEN) == 0);
@@ -176,7 +176,7 @@ static void test_uds(void)
     static const uint8_t request[] = {0x22U, 0xF1U, 0x90U}; /* ReadDataByIdentifier F190 */
     static const uint8_t unknown[] = {0x22U, 0x12U, 0x34U}; /* a DID the ECU does not have */
     uint8_t              reply[LINK_BUF];
-    uint16_t             n = 0U;
+    uint32_t             n = 0U;
 
     for (unsigned round = 0U; round < 2U; ++round) {
         const uint8_t *req = (round == 0U) ? request : unknown;

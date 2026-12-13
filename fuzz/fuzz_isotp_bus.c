@@ -20,11 +20,12 @@
 #include "loopback.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "CHECK failed: %s:%d: %s\n", __FILE__, __LINE__, #c); abort(); } } while (0)
-#define MAX_MSG 700U
+#define MAX_MSG 5000U /* above 4095 the first frame uses the 32-bit length escape */
+#define RX_MAX 8192U
 
 static sim_bus_t bus;
-static uint8_t   rxa[ISOTP_MAX_MESSAGE], rxb[ISOTP_MAX_MESSAGE];
-static uint8_t   msg[MAX_MSG], got[ISOTP_MAX_MESSAGE];
+static uint8_t   rxa[RX_MAX], rxb[RX_MAX];
+static uint8_t   msg[MAX_MSG], got[RX_MAX];
 
 typedef struct {
     const uint8_t *plan;
@@ -100,8 +101,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     CHECK(sim_quiet(&bus));
     CHECK(!isotp_tx_busy(&bus.node[from]));
 
-    uint16_t n = 0;
-    const isotp_status_t st = isotp_receive(&bus.node[1U - from], got, (uint16_t)sizeof got, &n);
+    uint32_t n = 0;
+    const isotp_status_t st = isotp_receive(&bus.node[1U - from], got, (uint32_t)sizeof got, &n);
     if (plan.faults == 0U) {
         CHECK(st == ISOTP_OK && n == len && memcmp(got, msg, len) == 0);
         CHECK(bus.n_err[0] == 0U && bus.n_err[1] == 0U);
