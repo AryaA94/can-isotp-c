@@ -72,3 +72,18 @@ jobs:
         with:
           name: fuzz-crashes
           path: fuzz/crashes/
+
+  cortex-m:
+    name: Cortex-M4 build + QEMU self-test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
+      - run: >
+          cmake -S embedded -B build-arm -G Ninja
+          -DCMAKE_TOOLCHAIN_FILE=$PWD/embedded/arm-none-eabi.cmake
+      - run: cmake --build build-arm
+      - run: ctest --test-dir build-arm --output-on-failure
+      - run: scripts/cortexm_report.sh build-arm
