@@ -1,5 +1,7 @@
 # CAN signal decoder in C
 
+[![ci](https://github.com/AryaA94/can-isotp-c/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AryaA94/can-isotp-c/actions/workflows/ci.yml)
+
 An embedded-style C11 library that decodes and encodes signals in classic CAN frames
 (Intel and Motorola byte order, signed values, factor and offset), plus a host tool that
 reads a SocketCAN log and a DBC subset and prints the decoded signals.
