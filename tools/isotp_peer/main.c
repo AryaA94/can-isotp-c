@@ -1,0 +1,161 @@
+/*
+ * isotp_peer: drives ONE libcan ISO-TP link from text commands on stdin, one reply line on
+ * stdout per command. It exists so scripts/crosscheck_isotp.py can connect the link to an
+ * independent ISO-TP implementation. Time is supplied by the caller (milliseconds).
+ *
+ *   INIT <tx_id hex> <rx_id hex> <block_size> <stmin> <pad 0|1> <rx_cap>   -> OK | ERR <name>
+ *   SEND <hex payload>                                                      -> OK | ERR <name>
+ *   FRAME <now_ms> <id hex> <hex data, or - for none>                       -> OK | ERR <name>
+ *   POLL <now_ms>                    -> FRAME <id hex> <hex data> | NONE | ERR <name>
+ *   RECV                                                                    -> MSG <hex> | NONE
+ *   STATE                                          -> TX <0|1> RX <0|1>
+ * Anything malformed -> ERR usage.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "libcan/isotp.h"
+
+#define LINE_MAX_LEN 9000U
+
+static isotp_link_t link_state;
+static uint8_t      rx_storage[ISOTP_MAX_MESSAGE], tx_storage[ISOTP_MAX_MESSAGE], out_storage[ISOTP_MAX_MESSAGE];
+static bool         ready;
+
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int parse_hex(const char *s, uint8_t *out, size_t cap)
+{
+    if (strcmp(s, "-") == 0) return 0;
+    const size_t n = strlen(s);
+    if (n % 2U != 0U || n / 2U > cap) return -1;
+    for (size_t i = 0; i < n / 2U; i++) {
+        const int hi = hexval(s[2U * i]), lo = hexval(s[2U * i + 1U]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return (int)(n / 2U);
+}
+
+static int parse_num(const char *s, int base, unsigned long max, unsigned long *out)
+{
+    char *end = NULL;
+    if (s == NULL || *s == '\0' || *s == '-') return -1;
+    const unsigned long v = strtoul(s, &end, base);
+    if (*end != '\0' || v > max) return -1;
+    *out = v;
+    return 0;
+}
+
+static void print_hex(const uint8_t *d, size_t n)
+{
+    if (n == 0U) {
+        fputs("-", stdout);
+    }
+    for (size_t i = 0; i < n; i++) {
+        printf("%02X", d[i]);
+    }
+}
+
+static void reply_status(isotp_status_t st)
+{
+    if (st == ISOTP_OK) {
+        puts("OK");
+    } else {
+        printf("ERR %s\n", isotp_strerror(st));
+    }
+}
+
+int main(void)
+{
+    static char line[LINE_MAX_LEN + 2U];
+    while (fgets(line, sizeof line, stdin) != NULL) {
+        char *tok[8] = {0};
+        int   nt     = 0;
+        for (char *p = strtok(line, " \r\n"); p != NULL && nt < 8; p = strtok(NULL, " \r\n")) {
+            tok[nt++] = p;
+        }
+        const char *cmd = nt > 0 ? tok[0] : "";
+        if (strcmp(cmd, "INIT") == 0 && nt == 7) {
+            unsigned long txid, rxid, bs, stmin, pad, cap;
+            if (parse_num(tok[1], 16, 0x1FFFFFFFUL, &txid) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &rxid) ||
+                parse_num(tok[3], 10, 255, &bs) || parse_num(tok[4], 10, 255, &stmin) ||
+                parse_num(tok[5], 10, 1, &pad) || parse_num(tok[6], 10, ISOTP_MAX_MESSAGE, &cap)) {
+                puts("ERR usage");
+            } else {
+                isotp_config_t cfg;
+                isotp_status_t st = isotp_config_default(&cfg, (uint32_t)txid, (uint32_t)rxid);
+                if (st == ISOTP_OK) {
+                    cfg.block_size  = (uint8_t)bs;
+                    cfg.stmin       = (uint8_t)stmin;
+                    cfg.pad_enabled = pad != 0UL;
+                    st = isotp_init(&link_state, &cfg, rx_storage, (uint16_t)cap);
+                }
+                ready = st == ISOTP_OK;
+                reply_status(st);
+            }
+        } else if (!ready) {
+            puts("ERR not initialised");
+        } else if (strcmp(cmd, "SEND") == 0 && nt == 2) {
+            const int n = parse_hex(tok[1], tx_storage, sizeof tx_storage);
+            if (n < 0) {
+                puts("ERR usage");
+            } else {
+                reply_status(isotp_send(&link_state, tx_storage, (uint16_t)n, 0));
+            }
+        } else if (strcmp(cmd, "FRAME") == 0 && nt == 4) {
+            unsigned long now, id;
+            can_frame_t   f;
+            memset(&f, 0, sizeof f);
+            const int n = parse_hex(tok[3], f.data, sizeof f.data);
+            if (parse_num(tok[1], 10, 0xFFFFFFFFUL, &now) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &id) || n < 0) {
+                puts("ERR usage");
+            } else {
+                f.id  = (uint32_t)id;
+                f.dlc = (uint8_t)n;
+                reply_status(isotp_on_frame(&link_state, &f, (uint32_t)now));
+            }
+        } else if (strcmp(cmd, "POLL") == 0 && nt == 2) {
+            unsigned long now;
+            can_frame_t   f;
+            bool          have = false;
+            memset(&f, 0, sizeof f);
+            if (parse_num(tok[1], 10, 0xFFFFFFFFUL, &now)) {
+                puts("ERR usage");
+            } else {
+                const isotp_status_t st = isotp_poll(&link_state, (uint32_t)now, &f, &have);
+                if (st != ISOTP_OK) {
+                    reply_status(st);
+                } else if (have) {
+                    printf("FRAME %X ", (unsigned)f.id);
+                    print_hex(f.data, f.dlc);
+                    putchar('\n');
+                } else {
+                    puts("NONE");
+                }
+            }
+        } else if (strcmp(cmd, "RECV") == 0 && nt == 1) {
+            uint16_t n = 0;
+            if (isotp_receive(&link_state, out_storage, sizeof out_storage, &n) == ISOTP_OK) {
+                fputs("MSG ", stdout);
+                print_hex(out_storage, n);
+                putchar('\n');
+            } else {
+                puts("NONE");
+            }
+        } else if (strcmp(cmd, "STATE") == 0 && nt == 1) {
+            printf("TX %d RX %d\n", isotp_tx_busy(&link_state) ? 1 : 0, isotp_rx_ready(&link_state) ? 1 : 0);
+        } else {
+            puts("ERR usage");
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
