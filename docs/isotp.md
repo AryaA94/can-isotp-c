@@ -1,0 +1,109 @@
+# ISO-TP and the simulated UDS server
+
+`libcan/src/isotp.c` implements ISO-TP (ISO 15765-2 style) on top of classic CAN, and `libcan/src/uds.c` is a
+small simulated UDS server answering one service. Everything here is simulated: no real bus, no real ECU.
+It was written from public descriptions of the protocols, not from the paid standard documents.
+
+## What ISO-TP adds to CAN
+
+A classic CAN frame carries at most 8 data bytes. ISO-TP lets two nodes exchange a message of 1 to 4095
+bytes by cutting it into frames and reassembling it, with flow control so a slow receiver can slow the sender
+down. The first data byte of every frame is the PCI byte; its high nibble is the frame type.
+
+| type | first byte | meaning | data bytes in the frame |
+|---|---|---|---|
+| SF single frame | `0L` (L = 1..7) | whole message in one frame | L |
+| FF first frame | `1H LL` (12-bit length) | starts a longer message | 6 |
+| CF consecutive frame | `2N` (N = 0..15, wraps) | next slice | up to 7 |
+| FC flow control | `3S BS ST` | from the receiver | none |
+
+`S` is the flow status: 0 clear to send, 1 wait, 2 overflow. `BS` is the block size: how many consecutive
+frames the sender may send before the next FC (0 = no limit). `ST` is STmin, the minimum gap between
+consecutive frames: `0x00..0x7F` is milliseconds, `0xF1..0xF9` is 100 to 900 microseconds, everything else is
+reserved (this code treats a reserved value as 127 ms).
+
+Example, a 20-byte message (`isotp_trace` prints this, and a unit test checks it byte for byte):
+
+```
+tester  7E0  03 22 F1 90                  SF  request: 22 F1 90
+ecu     7E8  10 14 62 F1 90 54 45 53      FF  message length 0x014 = 20, first 6 bytes
+tester  7E0  30 00 00                     FC  clear to send, block size 0, STmin 0
+ecu     7E8  21 54 56 49 4E 30 30 30      CF  sequence number 1, next 7 bytes
+ecu     7E8  22 30 30 30 30 30 30 31      CF  sequence number 2, last 7 bytes
+```
+
+## The state machines
+
+The sending side and the receiving side of a link are independent, so one link can send and receive at the
+same time.
+
+Sender: `IDLE` -> `SEND_SF` (message <= 7 bytes; one frame, back to `IDLE`) or `SEND_FF` -> `WAIT_FC` ->
+`SEND_CF` (one frame per STmin) -> back to `WAIT_FC` at the end of each block -> `IDLE` after the last frame.
+Flow status "wait" restarts the N_Bs timer and is counted against `wft_max`; "overflow" aborts the send.
+
+Receiver: `IDLE` -> `RECEIVING` (after a valid first frame; a flow-control frame is queued) -> `COMPLETE`
+(after the last consecutive frame) -> `IDLE` when the application calls `isotp_receive()`.
+
+Timers (`N_Bs`: sender waiting for FC; `N_Cr`: receiver waiting for the next CF) are checked in
+`isotp_poll()`. Time is a 32-bit millisecond counter supplied by the caller; deadlines are compared with
+`(uint32_t)(now - deadline) < 0x80000000`, so the clock may wrap.
+
+## Using it
+
+```c
+isotp_config_t cfg;  isotp_config_default(&cfg, /*tx*/0x7E0, /*rx*/0x7E8);
+isotp_link_t   link; isotp_init(&link, &cfg, rx_buffer, sizeof rx_buffer);
+isotp_send(&link, data, len, now_ms);          // data is NOT copied: keep it valid until not busy
+for (;;) {                                      // the caller's loop
+    isotp_on_frame(&link, &received_frame, now_ms);       // feed every frame from the bus
+    isotp_poll(&link, now_ms, &frame_to_send, &have);     // fetch the next frame to transmit
+    if (isotp_rx_ready(&link)) isotp_receive(&link, out, sizeof out, &n);
+}
+```
+
+All functions return `isotp_status_t`. Protocol problems abort the affected transfer and return a specific
+code (wrong sequence number, timeouts, overflow, malformed frame, too many wait frames, reserved flow
+status); the link stays usable afterwards.
+
+## The simulated UDS server (service 0x22)
+
+`uds_handle_request()` turns one request into one reply, `uds_ecu_service()` connects it to an ISO-TP link.
+
+| | bytes |
+|---|---|
+| request | `22 <DID hi> <DID lo> [more DIDs]` |
+| positive reply | `62 <DID> <data>` for each DID, in request order |
+| negative reply | `7F 22 <NRC>` |
+
+NRCs, checked in this order (the order is this project's choice, not taken from the standard):
+`0x11` the service is not 0x22; `0x13` fewer than one whole DID or a half DID; `0x31` some DID is unknown
+(the whole request is refused, no partial reply); `0x14` the reply would not fit.
+
+Simplifications: no sessions, no security access, no `0x78` "response pending", every unknown DID is
+`0x31`. The DID table in the examples (VIN `TESTVIN0000000001`, a session byte, a serial number) is made up.
+
+## What was checked, and against what
+
+| check | command | result |
+|---|---|---|
+| unit tests on a loopback bus and on a bare link | `ctest --test-dir build -R 'test_isotp\|test_uds'` | see README, Results |
+| independent implementation, both directions, frame by frame | `python3 scripts/crosscheck_isotp.py` | see README, Results |
+| fuzzing (random frames and calls; faults injected on a bus) | `docs/fuzzing.md` | see `docs/fuzzing.md` |
+| no `malloc`, no recursion | `python3 scripts/check_core_constraints.py` | see README, Results |
+
+The independent implementation is `python-can-isotp` (version pinned in `requirements.txt`). The cross-check
+drives one libcan link (through the `isotp_peer` tool) and one `python-can-isotp` instance on a shared virtual
+clock. libcan sends and the other library receives, and the other way round. The messages must arrive intact,
+neither side may report an error, the sender must obey the receiver's block size and STmin, and the SF/FF/CF
+frames the two libraries produce for the same message must be byte-identical (padding included).
+
+## Not implemented, not validated
+
+- CAN FD (frames longer than 8 bytes), the 32-bit length escape for messages over 4095 bytes.
+- Extended and mixed addressing (only one CAN id per direction; 11-bit or 29-bit ids both work).
+- The N_As / N_Ar timers (confirmation that a frame was really put on the bus): the simulation has no bus
+  that can fail to transmit.
+- STmin of 100 to 900 microseconds is rounded up to 1 ms, because time is in whole milliseconds.
+- Not tested on real hardware, a Linux `vcan` interface (the machine used for development has no `AF_CAN`
+  support in its kernel), or a commercial diagnostic tool. The only independent reference used is the
+  `python-can-isotp` library.

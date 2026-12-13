@@ -1,0 +1,84 @@
+# Fuzzing
+
+Five libFuzzer targets in `fuzz/`, built with clang and AddressSanitizer + UBSan
+(`-fno-sanitize-recover=undefined`, so any undefined behaviour aborts):
+
+| target | what it feeds | invariants checked (abort on violation) |
+|---|---|---|
+| `fuzz_signal` | raw bytes copied into every field of a `can_signal_t` and `can_frame_t` (NaN, infinities, out-of-enum byte orders, `dlc > 8`, huge doubles) | failed calls never modify the frame or output; `get_raw(set_raw(x)) == x`; writing the old raw value back restores the frame; `validate` and `bit_positions` agree; positions are distinct and below 64 |
+| `fuzz_dbc` | arbitrary bytes as DBC text | every accepted signal is valid and decodes on a frame of its message's dlc; failure leaves the database empty; no leaks (LeakSanitizer) |
+| `fuzz_log` | arbitrary bytes as one log line | accepted frames are valid; strings are terminated and within bounds |
+| `fuzz_isotp` | a link configuration, then up to 400 random operations: receive a random frame (bad PCI, short dlc, wrong id, `dlc` 0..10), poll, send (lengths 0..4097), receive with a random buffer size, run the UDS ECU, move the clock (including across the 32-bit wrap) | the link's counters stay consistent (`rx_off <= rx_len <= rx_cap`, offsets inside lengths); `tx_busy`/`rx_ready` agree with the state; every transmitted frame is well formed (id, dlc, PCI fields fit the frame, padded when padding is on); a failed `isotp_receive` consumes nothing; send errors come in the documented order; the ECU's reply starts with `0x62` or `0x7F` |
+| `fuzz_isotp_bus` | two links on the loopback bus; input picks message length, block size, STmin, padding, direction and a per-frame fault plan (drop a frame, flip a bit of the first byte, flip a payload byte) | the bus always goes idle within a bound; with no fault injected the message arrives intact with no error on either side; with faults a delivered message is never longer than `max(sent length, 7)` |
+
+## Reproduce
+
+```bash
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCAN_BUILD_FUZZERS=ON -DCAN_BUILD_TESTS=OFF
+cmake --build build-fuzz
+cd fuzz && mkdir -p crashes
+for t in signal dbc log isotp isotp_bus; do
+  mkdir -p /tmp/fz/$t
+  ../build-fuzz/fuzz/fuzz_$t /tmp/fz/$t seeds/$t -runs=5000000 -seed=1 -max_len=4096 -artifact_prefix=crashes/${t}_
+done
+```
+
+`seeds/` holds the small committed seed corpus. The working corpus goes in `/tmp`.
+CI runs a shorter 200,000-execution smoke run of each target.
+
+## Documented run
+
+Ubuntu 24.04, clang 18.1.3 (libFuzzer), started from the committed `seeds/` with an empty working corpus,
+`-seed=1`, 5,000,000 executions per target. Results can vary slightly between runs and machines.
+(`cov` = edges covered, `ft` = features; both as printed by libFuzzer.)
+
+| target | executions | cov | ft | crashes / sanitizer reports |
+|---|---|---|---|---|
+| `fuzz_signal` | 5,000,000 | 97 | 233 | 0 |
+| `fuzz_dbc` | 5,000,000 | 197 | 960 | 0 |
+| `fuzz_log` | 5,000,000 | 66 | 180 | 0 |
+| `fuzz_isotp` | 5,000,000 | 191 | 1272 | 0 |
+| `fuzz_isotp_bus` | 5,000,000 | 123 | 556 | 0 |
+
+## Findings
+
+**The parser and signal fuzzers found no crashes.** The one real defect in the DBC parser was found earlier
+by a unit test, not by fuzzing: `parse_uint`'s bound check underflowed for single-digit overshoots, so `@2+`
+was accepted as a byte order. It is fixed and has a regression test (`test_syntax_errors_report_line_numbers`).
+
+**The ISO-TP fuzzer found one small defect in `libcan`.** After a multi-frame message had been read, a
+following single frame set `rx_len` but left `rx_off` at the old message's length, so `rx_off > rx_len`.
+Nothing misbehaved (`rx_off` is only used while receiving, and the next first frame resets it), but it was
+stale internal state. Fixed in `rx_single_frame`; the regression test
+`test_single_frame_after_multi_frame_leaves_consistent_counters` fails without the fix and passes with it.
+
+**Two other first-run failures were mistakes in my own harnesses, not bugs in the library**, and the
+harnesses were corrected:
+
+1. `fuzz_isotp` assumed `isotp_send` returns `BUSY` before it checks the length. It checks arguments first.
+   The header now documents that order.
+2. `fuzz_isotp_bus` assumed a damaged message can only get shorter. In a padded 8-byte single frame, a flipped
+   bit in the length nibble can make the receiver accept up to 7 bytes. ISO-TP has no checksum, so this is
+   expected; the invariant became `max(sent length, 7)`.
+
+After these fixes both ISO-TP targets ran 5,000,000 executions with no failure (table above).
+
+## Do the fuzzers actually detect bugs?
+
+As a sanity check, faults were injected into scratch copies of the code (not committed):
+
+1. removing the 8-byte limit in the log parser: `fuzz_log` aborted with a deadly signal;
+2. removing the range check before the `double` to `uint64_t` cast in `can_signal_encode`:
+   `fuzz_signal` reported `runtime error: 1.43195e+252 is outside the range of representable
+   values of type 'unsigned long'`;
+3. removing the capacity check on first frames in `isotp.c`: `fuzz_isotp` failed the invariant
+   `rx_len <= rx_cap`;
+4. loosening the output-buffer check in `isotp_receive` by 100 bytes: `fuzz_isotp` failed the invariant
+   `len <= ocap`.
+
+## What is not fuzzed
+
+The command-line front ends (`candecode`, `cansignal`, `isotp_trace`, `isotp_peer`) are thin wrappers and
+were not fuzzed as programs. Only the parsers and the core library were. The UDS request handler is not a
+separate fuzz target: `fuzz_isotp` reaches it through `uds_ecu_service()` with random requests, and
+`test_random_requests_always_give_a_well_formed_reply` runs 5000 random requests against it.
