@@ -292,6 +292,33 @@ static dbc_status_t parse_bo(cursor_t *c, dbc_db_t *db, dbc_diag_t *diag, size_t
     return DBC_OK;
 }
 
+/* SIG_VALTYPE_ <message id> <signal name> : <0|1|2> ;   (1 = IEEE float, 2 = IEEE double)
+ * libcan decodes integers only, so a float or double signal is an error instead of being
+ * silently read as an integer. Type 0, and lines that do not parse, are ignored. */
+static dbc_status_t parse_valtype(cursor_t *c, dbc_diag_t *diag, size_t lineno)
+{
+    uint64_t     msg_id = 0, type = 0;
+    char        *name   = NULL;
+    dbc_status_t err    = DBC_ERR_SYNTAX;
+
+    if (!parse_uint(c, 0xFFFFFFFFULL, &msg_id) || !parse_ident(c, &name, &err)) {
+        if (err == DBC_ERR_NOMEM) {
+            set_diag(diag, lineno, "out of memory");
+            return err;
+        }
+        return DBC_OK;
+    }
+    free(name);
+    if (!accept(c, ':') || !parse_uint(c, 1000U, &type)) {
+        return DBC_OK;
+    }
+    if (type == 1U || type == 2U) {
+        set_diag(diag, lineno, "float and double signals (SIG_VALTYPE_) are not supported");
+        return DBC_ERR_UNSUPPORTED;
+    }
+    return DBC_OK;
+}
+
 /* SG_ <name> : <start>|<len>@<0|1><+|-> (<factor>,<offset>) [<min>|<max>] "<unit>" <receivers> */
 static dbc_status_t parse_sg(cursor_t *c, dbc_db_t *db, dbc_diag_t *diag, size_t lineno)
 {
@@ -432,6 +459,8 @@ dbc_status_t dbc_parse(const char *text, size_t len, dbc_db_t *db, dbc_diag_t *d
             if (!skip_signals) {
                 st = parse_sg(&c, db, diag, lineno);
             }
+        } else if (keyword(&c, "SIG_VALTYPE_")) {
+            st = parse_valtype(&c, diag, lineno);
         }
         /* any other line is ignored */
     }

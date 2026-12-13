@@ -199,6 +199,34 @@ static void test_skip_is_limited_to_the_pseudo_message(void)
                                 " SG_ C : bad\n", &db, &d));
 }
 
+/* SIG_VALTYPE_ marks a signal as IEEE float (1) or double (2). libcan decodes integers only, so
+ * reading such a file and printing integer values would be silently wrong: it must be an error.
+ * Type 0 (explicitly integer) and malformed lines are still ignored like any other line. */
+static void test_float_and_double_signals_are_rejected_not_misread(void)
+{
+    static const char *const head = "BO_ 256 M: 8 A\n SG_ F : 0|32@1+ (1,0) [0|0] \"\" B\n";
+    char                     text[256];
+    dbc_db_t                 db;
+    dbc_diag_t               d;
+
+    (void)snprintf(text, sizeof text, "%sSIG_VALTYPE_ 256 F : 1;\n", head);
+    TEST_ASSERT_EQUAL_INT(DBC_ERR_UNSUPPORTED, parse(text, &db, &d));
+    TEST_ASSERT_EQUAL_UINT(3, d.line);
+    TEST_ASSERT_NOT_NULL(strstr(d.msg, "SIG_VALTYPE_"));
+    TEST_ASSERT_EQUAL_UINT(0, db.n_messages);
+
+    (void)snprintf(text, sizeof text, "%sSIG_VALTYPE_ 256 F : 2;\n", head);
+    TEST_ASSERT_EQUAL_INT(DBC_ERR_UNSUPPORTED, parse(text, &db, &d));
+
+    (void)snprintf(text, sizeof text, "%sSIG_VALTYPE_ 256 F : 0;\n", head);
+    TEST_ASSERT_EQUAL_INT(DBC_OK, parse(text, &db, &d));
+    dbc_free(&db);
+
+    (void)snprintf(text, sizeof text, "%sSIG_VALTYPE_ nonsense\n", head);
+    TEST_ASSERT_EQUAL_INT(DBC_OK, parse(text, &db, &d));
+    dbc_free(&db);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -211,5 +239,6 @@ int main(void)
     RUN_TEST(test_many_messages_grow_dynamically);
     RUN_TEST(test_vector_independent_signals_message_is_skipped);
     RUN_TEST(test_skip_is_limited_to_the_pseudo_message);
+    RUN_TEST(test_float_and_double_signals_are_rejected_not_misread);
     return UNITY_END();
 }

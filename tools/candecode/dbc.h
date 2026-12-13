@@ -6,8 +6,9 @@
  * Every other DBC line (VERSION, NS_, BU_, CM_, VAL_, BA_, ...) is ignored.
  * Vector's pseudo-message VECTOR__INDEPENDENT_SIG_MSG (signals that are on no frame) is skipped
  * together with its signals.
- * Not supported, reported as errors: multiplexed signals, messages with
- * dlc > 8, duplicate message ids, signals that do not fit their message.
+ * Not supported, reported as errors: multiplexed signals, float/double signals
+ * (SIG_VALTYPE_ 1 or 2), messages with dlc > 8, duplicate message ids, signals that
+ * do not fit their message.
  */
 #ifndef CANDECODE_DBC_H
 #define CANDECODE_DBC_H
