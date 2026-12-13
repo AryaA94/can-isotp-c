@@ -1,15 +1,16 @@
 /**
  * @file isotp.h
- * @brief ISO-TP (ISO 15765-2 style) transport for classic CAN: single-frame and
+ * @brief ISO-TP (ISO 15765-2 style) transport for classic CAN and CAN FD: single-frame and
  *        multi-frame segmentation / reassembly with flow control.
  *
- * Scope: classic CAN (8-byte frames), normal addressing (one CAN id per
- * direction), messages of 1..4095 bytes. Not implemented: CAN FD, extended or
- * mixed addressing, the 32-bit length escape, and the N_As / N_Ar bus-level
- * confirmation timers. Written from public descriptions of the protocol, not
- * from the (paid) standard text. Cross-checked against the python-can-isotp
- * library (scripts/crosscheck_isotp.py); not tested on real hardware or against
- * a commercial diagnostic stack.
+ * Scope: normal addressing (one CAN id per direction), messages of 1..4095 bytes, classic CAN
+ * frames (8 bytes) and CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this
+ * link sends (8 = classic, the default); received frames of either kind are always accepted.
+ * Not implemented: extended or mixed addressing, the 32-bit length escape, the CAN FD
+ * bit-rate-switch flag, and the N_As / N_Ar bus-level confirmation timers. Written from public
+ * descriptions of the protocol, not from the (paid) standard text. Cross-checked against the
+ * python-can-isotp library (scripts/crosscheck_isotp.py); not tested on real hardware or
+ * against a commercial diagnostic stack.
  *
  * Same style as can.h: no dynamic allocation, no recursion, every function
  * returns a status code. The link is driven by the caller:
@@ -29,6 +30,7 @@ extern "C" {
 
 #define ISOTP_MAX_MESSAGE 4095U /**< largest message with the 12-bit length field */
 #define ISOTP_SF_MAX_DATA 7U    /**< largest single-frame payload on classic CAN */
+#define ISOTP_DL_CLASSIC 8U     /**< cfg.tx_dl for classic CAN frames (the default) */
 
 typedef enum {
     ISOTP_OK = 0,
@@ -58,7 +60,8 @@ typedef struct {
     uint32_t n_cr_ms;     /**< receiver: max wait between consecutive frames */
     uint8_t  wft_max;     /**< sender: max consecutive FC "wait" frames tolerated */
     bool     pad_enabled; /**< pad every frame to 8 bytes with pad_byte */
-    uint8_t  pad_byte;
+    uint8_t  pad_byte;    /**< also fills the padding CAN FD frames need to reach a legal length */
+    uint8_t  tx_dl;       /**< frame data length this link sends: 8 (classic) or 12, 16, 20, 24, 32, 48, 64 (CAN FD) */
 } isotp_config_t;
 
 typedef enum { ISOTP_TX_IDLE = 0, ISOTP_TX_SEND_SF, ISOTP_TX_SEND_FF, ISOTP_TX_WAIT_FC,
@@ -77,6 +80,7 @@ typedef struct {
     uint8_t         *rx_buf;
     uint16_t         rx_cap, rx_len, rx_off;
     uint8_t          rx_sn, rx_block;
+    uint8_t          rx_dl; /**< frame data length of the first frame of the message being received */
     uint32_t         rx_deadline;
     bool             fc_pending;
     uint8_t          fc_status;

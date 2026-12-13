@@ -795,6 +795,387 @@ static void test_every_null_argument_and_config_field_is_checked_alone(void)
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive(&l, buf, sizeof buf, NULL));
 }
 
+/* ---------------------------------------------------------------- CAN FD */
+static const uint8_t fd_dls[] = {12, 16, 20, 24, 32, 48, 64};
+static const uint8_t all_dls[] = {8, 12, 16, 20, 24, 32, 48, 64};
+#define N_ALL_DL (sizeof all_dls / sizeof all_dls[0])
+
+/* A frame with the FD flag, for feeding a bare link. */
+static can_frame_t mkfd(uint8_t dlc, const uint8_t *d)
+{
+    can_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.id  = 0x7E0;
+    f.fd  = true;
+    f.dlc = dlc;
+    if (d != NULL) memcpy(f.data, d, dlc);
+    return f;
+}
+
+static unsigned legal_len(unsigned n) /* smallest legal CAN FD frame length that holds n bytes */
+{
+    return can_fd_length_round_up((uint8_t)n);
+}
+
+static void test_fd_frame_capacities(void)
+{
+    /* SF holds dl-2 (escape header), FF holds dl-2, CF holds dl-1: worked out from the header sizes */
+    for (unsigned i = 0; i < N_ALL_DL; i++) {
+        const unsigned dl = all_dls[i];
+        ca.tx_dl = cb.tx_dl = (uint8_t)dl;
+        const unsigned sf_cap = dl == 8 ? 7 : dl - 2;
+        const unsigned ff_cap = dl - 2, cf_cap = dl - 1;
+        start();
+        fill(msg, 4095, 3);
+        /* longest single frame: one frame, no flow control */
+        OK(isotp_send(&bus.node[0], msg, (uint16_t)sf_cap, bus.now));
+        sim_run_until_quiet(&bus, 100);
+        TEST_ASSERT_EQUAL_UINT(1, bus.n_trace);
+        TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 0, PCI_SF));
+        uint16_t n = 0;
+        OK(isotp_receive(&bus.node[1], got, sizeof got, &n));
+        TEST_ASSERT_EQUAL_UINT16(sf_cap, n);
+        /* one byte more needs a first frame */
+        start();
+        OK(isotp_send(&bus.node[0], msg, (uint16_t)(sf_cap + 1U), bus.now));
+        sim_run_until_quiet(&bus, 100);
+        TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 0, PCI_FF));
+        TEST_ASSERT_EQUAL_UINT(ceil_div(sf_cap + 1U - ff_cap, cf_cap), sim_count(&bus, 0, PCI_CF));
+        TEST_ASSERT_EQUAL_UINT8(dl, bus.trace[0].frame.dlc); /* an FF fills the frame */
+    }
+}
+
+static void test_fd_every_length_arrives_intact_for_every_frame_size(void)
+{
+    for (unsigned i = 0; i < N_ALL_DL; i++) {
+        ca.tx_dl = cb.tx_dl = all_dls[i];
+        for (unsigned pad = 0; pad < 2; pad++) {
+            ca.pad_enabled = cb.pad_enabled = pad != 0;
+            for (uint16_t len = 1; len <= 4095; len = (uint16_t)(len < 300 ? len + 1U : len + 37U)) {
+                start();
+                transfer_ok(len & 1U, len, len);
+            }
+            start();
+            transfer_ok(0, 4095, 9);
+        }
+    }
+}
+
+static void test_fd_single_frame_header_and_padding(void)
+{
+    for (unsigned i = 0; i < sizeof fd_dls; i++) {
+        ca.tx_dl = cb.tx_dl = fd_dls[i];
+        for (unsigned pad = 0; pad < 2; pad++) {
+            ca.pad_enabled = cb.pad_enabled = pad != 0;
+            for (uint16_t len = 1; len <= (uint16_t)(fd_dls[i] - 2U); len++) {
+                start();
+                transfer_ok(0, len, len);
+                const can_frame_t *f = &bus.trace[0].frame;
+                TEST_ASSERT_TRUE(f->fd);
+                if (len <= 7) {
+                    TEST_ASSERT_EQUAL_HEX8(len, f->data[0]); /* classic header */
+                } else {
+                    TEST_ASSERT_EQUAL_HEX8(0x00, f->data[0]); /* escape header */
+                    TEST_ASSERT_EQUAL_HEX8(len, f->data[1]);
+                }
+                const unsigned hdr   = len <= 7 ? 1U : 2U;
+                unsigned       want  = legal_len(hdr + len);
+                if (pad && want < 8) want = 8;
+                TEST_ASSERT_EQUAL_UINT(want, f->dlc);
+                for (unsigned k = hdr + len; k < f->dlc; k++) {
+                    TEST_ASSERT_EQUAL_HEX8(0xCC, f->data[k]); /* padding is the configured byte */
+                }
+            }
+        }
+    }
+}
+
+static void test_fd_padding_byte_is_configurable(void)
+{
+    ca.tx_dl = cb.tx_dl = 16;
+    ca.pad_byte         = 0x55;
+    start();
+    transfer_ok(0, 9, 1); /* 2 + 9 = 11 bytes -> 12-byte frame */
+    TEST_ASSERT_EQUAL_UINT8(12, bus.trace[0].frame.dlc);
+    TEST_ASSERT_EQUAL_HEX8(0x55, bus.trace[0].frame.data[11]);
+}
+
+static void test_fd_flow_control_frames_are_fd_frames_of_their_own_size(void)
+{
+    ca.tx_dl = cb.tx_dl = 64;
+    start();
+    transfer_ok(0, 500, 4);
+    const sim_trace_t *fc = NULL;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 1U) fc = &bus.trace[i];
+    }
+    TEST_ASSERT_NOT_NULL(fc);
+    TEST_ASSERT_TRUE(fc->frame.fd);
+    TEST_ASSERT_EQUAL_UINT8(8, fc->frame.dlc); /* 3 bytes padded up to the 8-byte minimum */
+    ca.pad_enabled = cb.pad_enabled = false;
+    start();
+    transfer_ok(0, 500, 4);
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 1U) {
+            TEST_ASSERT_EQUAL_UINT8(3, bus.trace[i].frame.dlc);
+        }
+    }
+}
+
+static void test_fd_unpadded_last_consecutive_frame_is_rounded_to_a_legal_length(void)
+{
+    ca.tx_dl = cb.tx_dl = 64;
+    ca.pad_enabled = cb.pad_enabled = false;
+    start();
+    transfer_ok(0, 62 + 63 + 20, 6); /* FF 62, one full CF 63, last CF 20 data + 1 header -> 24 */
+    const sim_trace_t *last    = &bus.trace[0];
+    unsigned           cf_seen = 0;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 0U && (bus.trace[i].frame.data[0] >> 4) == PCI_CF) {
+            cf_seen++;
+            last = &bus.trace[i];
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(2, cf_seen);
+    TEST_ASSERT_EQUAL_UINT8(24, last->frame.dlc);
+}
+
+static void test_fd_peers_with_different_frame_sizes_interoperate(void)
+{
+    /* the receiver learns the sender's size from the first frame; it does not need the same setting */
+    for (unsigned a = 0; a < N_ALL_DL; a++) {
+        for (unsigned b = 0; b < N_ALL_DL; b++) {
+            ca.tx_dl = all_dls[a];
+            cb.tx_dl = all_dls[b];
+            const uint16_t lens[] = {1, 7, 8, 62, 63, 64, 100, 777, 4095};
+            for (unsigned i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+                start();
+                transfer_ok(0, lens[i], i);
+                start();
+                transfer_ok(1, lens[i], i + 50U);
+            }
+        }
+    }
+}
+
+static void test_fd_block_size_and_stmin_work_with_big_frames(void)
+{
+    ca.tx_dl = cb.tx_dl = 32;
+    cb.block_size       = 3;
+    cb.stmin            = 5;
+    start();
+    transfer_ok(0, 800, 2); /* FF 30, then 31 per CF: 25 CFs -> 9 blocks of 3 -> 9 FCs */
+    TEST_ASSERT_EQUAL_UINT(25, sim_count(&bus, 0, PCI_CF));
+    TEST_ASSERT_EQUAL_UINT(9, sim_count(&bus, 1, PCI_FC));
+    /* STmin 5 ms: inside a block (3 CFs) consecutive CFs are at least 5 ms apart */
+    unsigned idx = 0;
+    uint32_t prev = 0;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        if (bus.trace[i].from == 0U && (bus.trace[i].frame.data[0] >> 4) == PCI_CF) {
+            if (idx % 3U != 0U) {
+                TEST_ASSERT_TRUE(bus.trace[i].t_ms - prev >= 5U);
+            }
+            prev = bus.trace[i].t_ms;
+            idx++;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT(25, idx);
+}
+
+static void test_fd_link_accepts_classic_frames_and_classic_link_accepts_fd_ones(void)
+{
+    ca.tx_dl = 8;
+    cb.tx_dl = 64;
+    start();
+    transfer_ok(0, 1000, 1); /* classic sender, FD receiver */
+    TEST_ASSERT_FALSE(bus.trace[0].frame.fd);
+    transfer_ok(1, 1000, 2); /* FD sender, classic receiver (accepts bigger frames) */
+}
+
+static void test_fd_received_single_frame_rules(void)
+{
+    link_init();
+    uint8_t d[64];
+    memset(d, 0xAA, sizeof d);
+    can_frame_t f;
+
+    d[0] = 0x00; d[1] = 10; /* escape SF of 10 bytes in a 12-byte frame */
+    f = mkfd(12, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_OK, isotp_on_frame(&L, &f, 0));
+    uint16_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(10, n);
+    TEST_ASSERT_EQUAL_HEX8(0xAA, got[9]);
+
+    d[1] = 62; /* the longest in a 64-byte frame */
+    f    = mkfd(64, d);
+    OK(isotp_on_frame(&L, &f, 0));
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(62, n);
+
+    d[1] = 63; /* one too many for the frame */
+    f    = mkfd(64, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    d[1] = 0; /* length zero */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    d[1] = 5; /* escape in a frame of 8 or less is not allowed */
+    f    = mkfd(8, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    d[0] = 0x05; /* classic header in a frame longer than 8 is not allowed */
+    f    = mkfd(12, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    d[0] = 0x08; /* nibble 8 never valid */
+    f    = mkfd(8, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    TEST_ASSERT_FALSE(isotp_rx_ready(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, L.rx_state);
+}
+
+static void test_fd_received_first_frame_rules(void)
+{
+    uint8_t d[64];
+    memset(d, 0x11, sizeof d);
+    /* a first frame must fill its frame and carry a length that would not fit a single frame of that size */
+    const struct { uint8_t dlc; uint16_t len; isotp_status_t want; } c[] = {
+        {12, 10, ISOTP_ERR_INVALID_FRAME}, /* a 12-byte SF holds 10: 10 bytes must go in a SF */
+        {12, 11, ISOTP_OK},
+        {64, 62, ISOTP_ERR_INVALID_FRAME},
+        {64, 63, ISOTP_OK},
+        {64, 4095, ISOTP_OK},
+        {8, 7, ISOTP_ERR_INVALID_FRAME},
+        {8, 8, ISOTP_OK},
+        {48, 46, ISOTP_ERR_INVALID_FRAME},
+        {48, 47, ISOTP_OK},
+    };
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        link_init();
+        d[0]         = (uint8_t)(0x10U | (c[i].len >> 8));
+        d[1]         = (uint8_t)c[i].len;
+        can_frame_t f = mkfd(c[i].dlc, d);
+        f.fd         = c[i].dlc > 8;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(c[i].want, isotp_on_frame(&L, &f, 0), "FF case");
+        TEST_ASSERT_EQUAL_INT(c[i].want == ISOTP_OK ? ISOTP_RX_RECEIVING : ISOTP_RX_IDLE, L.rx_state);
+    }
+    /* an FF shorter than 8 bytes, with or without the FD flag */
+    link_init();
+    d[0] = 0x10; d[1] = 0xFF;
+    can_frame_t f = mkf(0x7E0, 6, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    /* a 12-bit length of 0 is the 32-bit escape: not supported */
+    d[1] = 0;
+    f    = mkfd(64, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+}
+
+static void test_fd_received_consecutive_frame_size_rules(void)
+{
+    uint8_t d[64];
+    memset(d, 0x22, sizeof d);
+    can_frame_t f;
+    /* FF of 100 bytes in 32-byte frames: 30 in the FF, then CFs of 31, 31, 8 */
+    d[0] = 0x10; d[1] = 100;
+    f    = mkfd(32, d);
+    link_init();
+    OK(isotp_on_frame(&L, &f, 0));
+    d[0] = 0x21;
+    f    = mkfd(24, d); /* a non-final CF smaller than the FF's size: error, reception ends */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, L.rx_state);
+
+    d[0] = 0x10; d[1] = 100;
+    f    = mkfd(32, d);
+    link_init();
+    OK(isotp_on_frame(&L, &f, 0));
+    d[0] = 0x21;
+    f    = mkfd(48, d); /* larger than the FF's size: also an error */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
+
+    /* the correct sequence, with a last CF holding 8 data bytes in a short frame */
+    link_init();
+    d[0] = 0x10; d[1] = 100;
+    f    = mkfd(32, d);
+    OK(isotp_on_frame(&L, &f, 0));
+    d[0] = 0x21; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 1));
+    d[0] = 0x22; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 2));
+    d[0] = 0x23; f = mkfd(12, d); OK(isotp_on_frame(&L, &f, 3)); /* 9 bytes needed, 12 is legal */
+    TEST_ASSERT_TRUE(isotp_rx_ready(&L));
+    uint16_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(100, n);
+
+    /* the last CF too short for its data */
+    link_init();
+    d[0] = 0x10; d[1] = 100;
+    f    = mkfd(32, d);
+    OK(isotp_on_frame(&L, &f, 0));
+    d[0] = 0x21; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 1));
+    d[0] = 0x22; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 2));
+    d[0] = 0x23; f = mkfd(8, d);
+    f.fd = false;
+    f.dlc = 8; /* 1 + 8 data bytes needed (100 - 30 - 62 = 8): 8 is too short */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 3));
+}
+
+static void test_fd_flow_control_sent_by_a_receiver_of_fd_frames(void)
+{
+    uint8_t d[64] = {0x10, 100};
+    link_init();
+    can_frame_t f = mkfd(32, d);
+    OK(isotp_on_frame(&L, &f, 0));
+    bool have = false;
+    can_frame_t fc = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x30, fc.data[0]);
+    TEST_ASSERT_FALSE(fc.fd); /* this link is configured for classic frames */
+}
+
+static void test_fd_config_validation(void)
+{
+    for (unsigned dl = 0; dl < 256; dl++) {
+        isotp_config_t c = cb;
+        c.tx_dl          = (uint8_t)dl;
+        isotp_link_t l;
+        uint8_t      buf[16];
+        const bool   legal = dl == 8 || dl == 12 || dl == 16 || dl == 20 || dl == 24 || dl == 32 ||
+                           dl == 48 || dl == 64;
+        TEST_ASSERT_EQUAL_INT(legal ? ISOTP_OK : ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    }
+    isotp_config_t d;
+    OK(isotp_config_default(&d, 1, 2));
+    TEST_ASSERT_EQUAL_UINT8(8, d.tx_dl); /* classic by default */
+}
+
+static void test_fd_ids_extended_and_fd_flag_on_every_frame(void)
+{
+    ca.tx_dl = cb.tx_dl = 20;
+    ca.extended = cb.extended = true;
+    ca.tx_id = 0x18DA00F1; ca.rx_id = 0x18DAF100;
+    cb.tx_id = 0x18DAF100; cb.rx_id = 0x18DA00F1;
+    start();
+    transfer_ok(0, 300, 7);
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        TEST_ASSERT_TRUE(bus.trace[i].frame.fd);
+        TEST_ASSERT_TRUE(bus.trace[i].frame.extended);
+    }
+}
+
+static void test_fd_random_transfers_with_random_settings(void)
+{
+    uint32_t rng = 12345U;
+    for (unsigned it = 0; it < 400; it++) {
+        rng = rng * 1664525U + 1013904223U;
+        ca.tx_dl = all_dls[(rng >> 8) % N_ALL_DL];
+        cb.tx_dl = all_dls[(rng >> 12) % N_ALL_DL];
+        ca.pad_enabled = (rng >> 16) & 1U;
+        cb.pad_enabled = (rng >> 17) & 1U;
+        cb.block_size  = (uint8_t)((rng >> 18) % 5U);
+        cb.stmin       = (uint8_t)((rng >> 21) % 3U);
+        start();
+        transfer_ok((rng >> 23) & 1U, (uint16_t)(1U + (rng >> 4) % 4095U), it);
+    }
+}
+
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -837,5 +1218,21 @@ int main(void)
     RUN_TEST(test_config_validation);
     RUN_TEST(test_extended_ids);
     RUN_TEST(test_random_transfers_all_arrive_intact);
+    RUN_TEST(test_fd_frame_capacities);
+    RUN_TEST(test_fd_every_length_arrives_intact_for_every_frame_size);
+    RUN_TEST(test_fd_single_frame_header_and_padding);
+    RUN_TEST(test_fd_padding_byte_is_configurable);
+    RUN_TEST(test_fd_flow_control_frames_are_fd_frames_of_their_own_size);
+    RUN_TEST(test_fd_unpadded_last_consecutive_frame_is_rounded_to_a_legal_length);
+    RUN_TEST(test_fd_peers_with_different_frame_sizes_interoperate);
+    RUN_TEST(test_fd_block_size_and_stmin_work_with_big_frames);
+    RUN_TEST(test_fd_link_accepts_classic_frames_and_classic_link_accepts_fd_ones);
+    RUN_TEST(test_fd_received_single_frame_rules);
+    RUN_TEST(test_fd_received_first_frame_rules);
+    RUN_TEST(test_fd_received_consecutive_frame_size_rules);
+    RUN_TEST(test_fd_flow_control_sent_by_a_receiver_of_fd_frames);
+    RUN_TEST(test_fd_config_validation);
+    RUN_TEST(test_fd_ids_extended_and_fd_flag_on_every_frame);
+    RUN_TEST(test_fd_random_transfers_with_random_settings);
     return UNITY_END();
 }
