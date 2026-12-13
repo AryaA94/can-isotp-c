@@ -107,8 +107,9 @@ static void bus_tick(isotp_link_t *a, isotp_link_t *b, uint32_t t)
     }
 }
 
-/* One 100-byte message from link A to link B, A sending frames of dl_a bytes, B frames of dl_b. */
-static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b)
+/* One 100-byte message from link A to link B, A sending frames of dl_a bytes, B frames of dl_b;
+ * with `addressed`, extended addressing (A is node 0x10, B node 0x20, one shared CAN id). */
+static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b, bool addressed)
 {
     isotp_config_t ca, cb;
     isotp_link_t   a, b;
@@ -118,6 +119,13 @@ static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b)
     cb.stmin = 1U;
     ca.tx_dl = dl_a;
     cb.tx_dl = dl_b;
+    if (addressed) {
+        ca.addressing = cb.addressing = ISOTP_ADDR_EXTENDED;
+        ca.rx_id = 0x7E0U; /* both directions on 0x7E0, told apart by the address byte */
+        cb.tx_id = 0x7E0U;
+        ca.tx_addr = 0x20U; ca.rx_addr = 0x10U;
+        cb.tx_addr = 0x10U; cb.rx_addr = 0x20U;
+    }
 
     plat_puts(what);
     plat_puts(":\n");
@@ -146,9 +154,10 @@ static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b)
 
 static void test_isotp(void)
 {
-    isotp_roundtrip("isotp, classic CAN frames (8 bytes)", 8U, 8U);
-    isotp_roundtrip("isotp, CAN FD frames (64 bytes)", 64U, 64U);
-    isotp_roundtrip("isotp, CAN FD sender (24 bytes), classic receiver", 24U, 8U);
+    isotp_roundtrip("isotp, classic CAN frames (8 bytes)", 8U, 8U, false);
+    isotp_roundtrip("isotp, CAN FD frames (64 bytes)", 64U, 64U, false);
+    isotp_roundtrip("isotp, CAN FD sender (24 bytes), classic receiver", 24U, 8U, false);
+    isotp_roundtrip("isotp, extended addressing, one shared CAN id (8 bytes)", 8U, 8U, true);
 }
 
 /* ---- 3. UDS ------------------------------------------------------------------------- */
