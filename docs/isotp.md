@@ -61,6 +61,34 @@ ecu     7E8  21 54 56 49 4E 30 30 30      CF  sequence number 1, next 7 bytes
 ecu     7E8  22 30 30 30 30 30 30 31      CF  sequence number 2, last 7 bytes
 ```
 
+### Extended and mixed addressing
+
+With normal addressing the CAN id alone says which link a frame belongs to. Two other schemes put one address
+byte in front of the protocol control byte, so every frame type moves up one byte and carries one data byte less:
+
+| `cfg.addressing` | byte 0 | receiver keeps a frame when |
+|---|---|---|
+| `ISOTP_ADDR_NORMAL` (default) | protocol control byte | the id is `rx_id` |
+| `ISOTP_ADDR_EXTENDED` | target address: `tx_addr` = the peer's address | the id is `rx_id` and byte 0 is `rx_addr` (our own address) |
+| `ISOTP_ADDR_MIXED` | address extension, the same in both directions (`tx_addr == rx_addr`) | the id is `rx_id` and byte 0 is `rx_addr` |
+
+Frames whose address byte belongs to another node are ignored, even halfway through a message: they are another
+node's traffic, not a protocol error. Because the byte tells the directions apart, extended addressing may use
+one CAN id for both directions (`tx_id == rx_id`) as long as `tx_addr != rx_addr`; `isotp_init` refuses the
+other combinations. Capacities with the address byte: a classic single frame holds 6 bytes (CAN FD: up to
+`tx_dl - 3`, with the 2-byte escape header above 6), a first frame `tx_dl - 3` (`tx_dl - 7` with the 32-bit
+length escape), a consecutive frame `tx_dl - 2`, and flow control is 4 bytes before padding. Example, extended
+addressing, no padding, node 0x10 sends 7 bytes to node 0x20 (a unit test checks these bytes):
+
+```
+A  20 10 07 m0 m1 m2 m3 m4    FF  to node 0x20, length 7, first 5 bytes
+B  10 30 00 00                FC  to node 0x10, clear to send
+A  20 21 m5 m6                CF  to node 0x20, sequence number 1, last 2 bytes
+```
+
+The library does not build ids: the 29-bit id layouts usually paired with these schemes (for example
+`0x18CE<target><source>` for mixed addressing) are set by the caller in `tx_id` and `rx_id`.
+
 ## The state machines
 
 The sending side and the receiving side of a link are independent, so one link can send and receive at the
@@ -130,7 +158,7 @@ frames the two libraries produce for the same message must be byte-identical (pa
 
 - For CAN FD, the bit-rate-switch (BRS) flag is not modelled: the simulation has no bit timing. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
   parser and the log reader are classic CAN only.
-- Extended and mixed addressing (only one CAN id per direction; 11-bit or 29-bit ids both work).
+- Functional (one-to-many) addressing is not treated specially: a link talks to one peer.
 - The N_As / N_Ar timers (confirmation that a frame was really put on the bus): the simulation has no bus
   that can fail to transmit.
 - STmin of 100 to 900 microseconds is rounded up to 1 ms, because time is in whole milliseconds.
