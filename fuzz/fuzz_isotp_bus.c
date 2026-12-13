@@ -1,7 +1,7 @@
 /*
  * libFuzzer target: two ISO-TP links on the loopback bus (sim/loopback.h) with faults
  * injected from the input. The input chooses message length and content, block size,
- * STmin, padding, direction, and a per-frame fault plan: pass, drop, flip a bit
+ * STmin, padding, direction, each node's frame size (classic 8 bytes or CAN FD 12..64), and a per-frame fault plan: pass, drop, flip a bit
  * in the low nibble of the first byte (sequence number, SF length, FC status), or flip a byte.
  *
  * Invariants (abort() on violation):
@@ -47,8 +47,8 @@ static bool fault_filter(void *ctx, unsigned seq, unsigned from, can_frame_t *f)
         f->data[0] ^= (uint8_t)(1U << ((p->plan[seq] >> 2) & 3U));
         p->faults++;
         return true;
-    case 3: /* flip a payload byte (index 1..7) */
-        f->data[(((p->plan[seq] >> 2) & 7U) | 1U)] ^= 0x5AU;
+    case 3: /* flip a payload byte (any index but the first) */
+        f->data[1U + (((p->plan[seq] >> 2) & 7U) % (f->dlc > 1U ? (unsigned)f->dlc - 1U : 1U))] ^= 0x5AU;
         p->faults++;
         return true;
     default:
@@ -74,7 +74,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         isotp_config_default(&cb, 0x7E8U, 0x7E0U) != ISOTP_OK) {
         abort();
     }
+    static const uint8_t dl_tab[8] = {8, 12, 16, 20, 24, 32, 48, 64};
     ca.pad_enabled = cb.pad_enabled = pad;
+    ca.tx_dl                        = dl_tab[(data[4] >> 2) & 7U];
+    cb.tx_dl                        = dl_tab[(data[4] >> 5) & 7U];
     /* the receiving node's advertised flow control rules the sender */
     isotp_config_t *rxcfg = from == 0U ? &cb : &ca;
     rxcfg->block_size     = bs;

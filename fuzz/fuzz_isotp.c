@@ -8,8 +8,9 @@
  * Invariants checked after every operation (abort() on violation):
  *   - the link's private state is internally consistent (offsets inside lengths and buffers);
  *   - isotp_tx_busy()/isotp_rx_ready() agree with the state fields;
- *   - every frame the link transmits is well formed: id, dlc 1..8, a valid PCI header
- *     whose length fields fit the frame, padded to 8 when padding is on;
+ *   - every frame the link transmits is well formed: id, a legal length for its kind (classic
+ *     1..8, CAN FD up to the configured frame size), the FD flag matching the configuration,
+ *     a valid PCI header whose length fields fit the frame, padding rules followed;
  *   - isotp_receive() on success returns at most `cap` bytes and frees the buffer, and on
  *     failure leaves the message waiting;
  *   - a successful isotp_send() makes the link busy, and a send while busy returns BUSY;
@@ -66,27 +67,43 @@ static void check_state(const isotp_link_t *l)
         CHECK(l->tx_off <= l->tx_len);
     }
     CHECK(l->tx_sn <= 15U && l->rx_sn <= 15U);
+    if (l->rx_state == ISOTP_RX_RECEIVING) {
+        CHECK(l->rx_dl >= 8U && can_fd_length_valid(l->rx_dl));
+    }
+}
+
+static const uint8_t legal_dl[8] = {8, 12, 16, 20, 24, 32, 48, 64};
+
+static unsigned sf_cap(unsigned dl)
+{
+    return dl == 8U ? 7U : dl - 2U;
 }
 
 static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
 {
     CHECK(f->id == l->cfg.tx_id);
     CHECK(f->extended == l->cfg.extended);
-    CHECK(f->dlc >= 1U && f->dlc <= 8U);
+    const unsigned dl = l->cfg.tx_dl;
+    CHECK(f->dlc >= 1U && f->dlc <= dl);
+    CHECK(f->fd == (dl > 8U));
     CHECK(can_frame_validate(f) == CAN_OK);
     if (l->cfg.pad_enabled) {
-        CHECK(f->dlc == 8U);
+        CHECK(dl == 8U ? f->dlc == 8U : f->dlc >= 8U);
     }
     const unsigned type = (unsigned)(f->data[0] >> 4);
     switch (type) {
-    case 0: { /* single frame */
+    case 0: { /* single frame: classic header up to 7 bytes, escape header (CAN FD only) above */
         const unsigned n = f->data[0] & 0xFU;
-        CHECK(n >= 1U && n <= 7U && f->dlc >= 1U + n);
+        if (n != 0U) {
+            CHECK(n <= 7U && f->dlc >= 1U + n);
+        } else {
+            CHECK(dl > 8U && f->data[1] >= 8U && f->data[1] <= sf_cap(dl) && f->dlc >= 2U + f->data[1]);
+        }
         break;
     }
-    case 1: { /* first frame */
+    case 1: { /* first frame: fills the frame, and the message would not have fitted a single frame */
         const unsigned n = (unsigned)(((f->data[0] & 0xFU) << 8) | f->data[1]);
-        CHECK(n >= 8U && n <= ISOTP_MAX_MESSAGE && f->dlc == 8U);
+        CHECK(n > sf_cap(dl) && n <= ISOTP_MAX_MESSAGE && f->dlc == dl);
         break;
     }
     case 2: /* consecutive frame: at least one data byte */
@@ -108,6 +125,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     memset(&cfg, 0, sizeof cfg);
     const uint8_t flags = rd8(&r);
     cfg.extended        = (flags & 1U) != 0U;
+    cfg.tx_dl           = legal_dl[(flags >> 2) & 7U];
     cfg.pad_enabled     = (flags & 2U) != 0U;
     cfg.tx_id           = cfg.extended ? 0x18DA00F1U : 0x7E8U;
     cfg.rx_id           = cfg.extended ? 0x18DAF100U : 0x7E0U;
@@ -145,8 +163,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 f.extended = link.cfg.extended; /* mostly the right format */
                 f.id       = link.cfg.rx_id;
             }
-            f.dlc = (uint8_t)(rd8(&r) % 11U); /* includes 0 and 9, 10 */
-            for (unsigned k = 0; k < 8U; k++) {
+            const uint8_t pick = rd8(&r);
+            if ((pick & 0x80U) != 0U) { /* mostly legal lengths of either kind, FD flag set to suit */
+                f.dlc = (uint8_t)(pick & 0x7FU) % 9U;
+                if (f.dlc == 8U) {
+                    f.dlc = legal_dl[rd8(&r) & 7U];
+                }
+                f.fd = f.dlc > 8U || (rd8(&r) & 1U) != 0U;
+            } else { /* anything: illegal lengths, FD flag without FD length and the reverse */
+                f.dlc = (uint8_t)(pick % 70U);
+                f.fd  = (rd8(&r) & 1U) != 0U;
+            }
+            for (unsigned k = 0; k < CAN_FD_MAX_DLC; k++) {
                 f.data[k] = rd8(&r);
             }
             const can_frame_t before = f;
