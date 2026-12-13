@@ -157,6 +157,48 @@ static void test_many_messages_grow_dynamically(void)
     free(buf);
 }
 
+/* Real-world DBCs (e.g. the commaai/opendbc files) carry Vector's pseudo-message for signals that are not
+ * on any frame: "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX". It is not a CAN
+ * message, so it must be skipped together with its signals, not rejected for its huge id. */
+static void test_vector_independent_signals_message_is_skipped(void)
+{
+    static const char *const dbc =
+        "BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
+        " SG_ Loose : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n"
+        "\n"
+        "BO_ 256 Engine: 8 A\n"
+        " SG_ Speed : 0|16@1+ (1,0) [0|0] \"rpm\" B\n"
+        "BO_ 1073741824 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX\n"
+        " SG_ Loose2 : 40|30@0+ (1,0) [0|0] \"\" Vector__XXX\n";
+    dbc_db_t   db;
+    dbc_diag_t d;
+    TEST_ASSERT_EQUAL_INT(DBC_OK, parse(dbc, &db, &d));
+    TEST_ASSERT_EQUAL_UINT(1, db.n_messages);
+    const dbc_message_t *m = dbc_find(&db, 256, false);
+    TEST_ASSERT_NOT_NULL(m);
+    TEST_ASSERT_EQUAL_UINT(1, m->n_signals); /* the loose signals did not leak into Engine */
+    TEST_ASSERT_EQUAL_STRING("Speed", m->signals[0].name);
+    dbc_free(&db);
+}
+
+/* The skip applies to that one name only: a real message with a bad id is still an error, and
+ * a signal line with no message before it is still an error. */
+static void test_skip_is_limited_to_the_pseudo_message(void)
+{
+    dbc_db_t   db;
+    dbc_diag_t d;
+    TEST_ASSERT_EQUAL_INT(DBC_ERR_SEMANTIC,
+                          parse("BO_ 3221225472 NotThePseudoMessage: 0 X\n", &db, &d));
+    TEST_ASSERT_EQUAL_INT(DBC_ERR_SYNTAX,
+                          parse(" SG_ A : 0|8@1+ (1,0) [0|0] \"\" X\n", &db, &d));
+    /* the skip ends at the next BO_: a bad signal under a real message is still an error */
+    TEST_ASSERT_EQUAL_INT(DBC_ERR_SYNTAX,
+                          parse("BO_ 1 VECTOR__INDEPENDENT_SIG_MSG: 0 X\n"
+                                " SG_ B : 0|8@1+ (1,0) [0|0] \"\" X\n"
+                                "BO_ 256 E: 8 A\n"
+                                " SG_ C : bad\n", &db, &d));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -167,5 +209,7 @@ int main(void)
     RUN_TEST(test_semantic_and_unsupported_errors);
     RUN_TEST(test_embedded_nul_and_garbage_do_not_crash);
     RUN_TEST(test_many_messages_grow_dynamically);
+    RUN_TEST(test_vector_independent_signals_message_is_skipped);
+    RUN_TEST(test_skip_is_limited_to_the_pseudo_message);
     return UNITY_END();
 }

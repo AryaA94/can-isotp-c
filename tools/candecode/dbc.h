@@ -4,6 +4,8 @@
  *
  * Host-side code: it allocates memory (the core library libcan does not).
  * Every other DBC line (VERSION, NS_, BU_, CM_, VAL_, BA_, ...) is ignored.
+ * Vector's pseudo-message VECTOR__INDEPENDENT_SIG_MSG (signals that are on no frame) is skipped
+ * together with its signals.
  * Not supported, reported as errors: multiplexed signals, messages with
  * dlc > 8, duplicate message ids, signals that do not fit their message.
  */

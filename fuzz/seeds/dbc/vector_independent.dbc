@@ -1,0 +1,5 @@
+BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX
+ SG_ Loose : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 256 Engine: 8 A
+ SG_ Speed : 0|16@1+ (0.25,0) [0|0] "rpm" B

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define DBC_EXTENDED_FLAG 0x80000000UL
+#define DBC_INDEPENDENT_SIGNALS "VECTOR__INDEPENDENT_SIG_MSG"
 #define DBC_MAX_LINE (1U << 20) /* refuse absurdly long lines (1 MiB) */
 
 typedef struct {
@@ -236,7 +237,8 @@ static dbc_signal_t *add_signal(dbc_message_t *m)
 }
 
 /* BO_ <id> <name> : <dlc> <sender> */
-static dbc_status_t parse_bo(cursor_t *c, dbc_db_t *db, dbc_diag_t *diag, size_t lineno)
+static dbc_status_t parse_bo(cursor_t *c, dbc_db_t *db, dbc_diag_t *diag, size_t lineno,
+                             bool *skip_signals)
 {
     uint64_t     raw_id = 0, dlc = 0;
     char        *name   = NULL;
@@ -251,6 +253,14 @@ static dbc_status_t parse_bo(cursor_t *c, dbc_db_t *db, dbc_diag_t *diag, size_t
         return err;
     }
     free(sender);
+
+    /* Vector's pseudo-message for signals that are not on any frame: no CAN id, 0 bytes. It is
+     * not a message, so add nothing and ignore the SG_ lines up to the next BO_ line. */
+    if (strcmp(name, DBC_INDEPENDENT_SIGNALS) == 0) {
+        free(name);
+        *skip_signals = true;
+        return DBC_OK;
+    }
 
     const bool     ext = (raw_id & DBC_EXTENDED_FLAG) != 0U;
     const uint32_t id  = (uint32_t)(raw_id & ~(uint64_t)DBC_EXTENDED_FLAG);
@@ -385,6 +395,7 @@ dbc_status_t dbc_parse(const char *text, size_t len, dbc_db_t *db, dbc_diag_t *d
     size_t       pos    = 0;
     size_t       lineno = 0;
     dbc_status_t st     = DBC_OK;
+    bool         skip_signals = false; /* inside VECTOR__INDEPENDENT_SIG_MSG */
 
     while (pos < len && st == DBC_OK) {
         size_t end = pos;
@@ -415,9 +426,12 @@ dbc_status_t dbc_parse(const char *text, size_t len, dbc_db_t *db, dbc_diag_t *d
         cursor_t c = {line};
         skip_ws(&c);
         if (keyword(&c, "BO_")) {
-            st = parse_bo(&c, db, diag, lineno);
+            skip_signals = false;
+            st           = parse_bo(&c, db, diag, lineno, &skip_signals);
         } else if (keyword(&c, "SG_")) {
-            st = parse_sg(&c, db, diag, lineno);
+            if (!skip_signals) {
+                st = parse_sg(&c, db, diag, lineno);
+            }
         }
         /* any other line is ignored */
     }
