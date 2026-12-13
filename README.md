@@ -160,7 +160,8 @@ extended ids, optional dots between bytes). Remote (`#R`) and CAN FD (`##`) fram
 ## Results
 
 Everything below is printed by `scripts/results.sh` (run it to reproduce) on the setup listed
-under *Environment*. Test data is synthetic.
+under *Environment*, except the Cortex-M figures, which come from `scripts/cortexm_report.sh`.
+Test data is synthetic.
 
 **Unit tests (Unity):** 115 test functions in 9 suites, all passing; 23 CTest entries in total,
 all passing.
@@ -213,6 +214,61 @@ Per transfer the messages must arrive intact, neither side may report an error, 
 receiver's block size and STmin, and the single/first/consecutive frames the two libraries produce for the
 same message must be identical, padding bytes included. This is one independent implementation, not the
 standard text and not real hardware. A `--quick` subset runs as a CTest entry.
+
+**Cortex-M4 build and run (emulated):** the three library sources are cross-compiled for an ARM Cortex-M4
+(`-mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Os`) with the same warning flags and `-Werror`, linked with a small
+self-test (`embedded/selftest.c`: a signal round trip, a 100-byte ISO-TP transfer with block size 4, and a UDS
+request that gets a positive and a negative reply), and run under QEMU's `mps2-an386` machine. Reproduce with
+(Ubuntu: `sudo apt-get install gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm`):
+
+```
+cmake -S embedded -B build-arm -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/embedded/arm-none-eabi.cmake
+cmake --build build-arm && ctest --test-dir build-arm --output-on-failure
+scripts/cortexm_report.sh build-arm
+```
+
+The build has no warnings; the CTest entry passes only if QEMU exits 0 (the program's return value, passed
+through ARM semihosting) and no line says `FAIL` or `FAULT`. The self-test fails (exit 1 and exit 2
+respectively) when an expectation is wrong or the CPU faults, and both cases were checked by injecting that fault.
+`scripts/cortexm_report.sh` prints (object paths shortened here):
+
+```
+== toolchain
+arm-none-eabi-gcc (15:13.2.rel1-2) 13.2.1 20231009
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
+
+== libcan objects (-Os, Cortex-M4 Thumb-2): text = code + read-only data; data/bss = static RAM
+   text	   data	    bss	    dec	    hex	filename
+   1544	      0	      0	   1544	    608	libcan/src/can.c.obj
+   1842	      0	      0	   1842	    732	libcan/src/isotp.c.obj
+    811	      0	      0	    811	    32b	libcan/src/uds.c.obj
+   4197	      0	      0	   4197	   1065	(TOTALS)
+
+== largest single stack frames in libcan (-fstack-usage; per function, NOT a worst-case call chain)
+  can_signal_validate          168 bytes
+  can_signal_encode            168 bytes
+  can_signal_set_raw           168 bytes
+
+== linked self-test image (libcan + program + soft-float/libm/libc pulled in by the linker)
+   text	   data	    bss	    dec	    hex	filename
+   9344	     80	   9616	  19040	   4a60	build-arm/selftest.elf
+   (bss includes the stack the linker script reserves, about 8 KiB, plus the test's static buffers)
+
+== where the linked image's code and read-only data comes from
+  libcan_arm.a                                 3360 bytes
+  libgcc.a                                     2388 bytes
+  program (self-test, startup, semihosting)    2386 bytes
+  libm.a                                        616 bytes
+  libc_nano.a                                   576 bytes
+  padding and merged-string remainder            18 bytes
+  total (.text)                                9344 bytes
+```
+
+What this shows: the library keeps **no static RAM** (data and bss are 0;
+all state is in structs the caller provides: `isotp_link_t` is 76 bytes and `uds_ecu_t` 36 bytes on this
+target, printed by the self-test; `ctest -V` shows them). Only 3,360 of the 4,197 bytes of library code end up in the self-test image
+because the linker drops functions the test never calls. About 2.4 KB of the image is software double-precision
+arithmetic from `libgcc` (every `libgcc` member linked is a `*df*` double routine): the Cortex-M4 FPU is single precision, so `double` signal maths is done in software.
 
 **Sanitizers:** the full CTest suite (23 entries) passes with `-DCAN_SANITIZE=ON`
 (ASan + UBSan, `-fno-sanitize-recover=undefined`) under both gcc 13.3.0 and clang 18.1.3.
@@ -294,8 +350,8 @@ Screenshots of the running app (all data is synthetic):
 - **No performance claims.** Signals are read bit by bit; nothing was benchmarked.
 - **Not fuzzed as programs:** the `candecode`, `cansignal`, `isotp_trace` and `isotp_peer` front ends (only
   the parsers and the core library are fuzzed).
-- **CI.** `.github/workflows/ci.yml` defines build/test (gcc, clang), sanitizer, static-analysis and
-  fuzz-smoke jobs using the same commands as above; check the repository's Actions tab for current status.
+- **CI.** `.github/workflows/ci.yml` defines build/test (gcc, clang), sanitizer, static-analysis,
+  fuzz-smoke and Cortex-M4 (build + QEMU self-test) jobs using the same commands as above; check the repository's Actions tab for current status.
 - **ISO-TP scope.** Classic CAN only, normal addressing (one CAN id per direction), messages of 1 to 4,095
   bytes. Not implemented: CAN FD, extended and mixed addressing, the 32-bit length escape, the N_As/N_Ar
   timers. STmin of 100 to 900 microseconds is rounded up to 1 ms. It was written from public descriptions of
@@ -305,6 +361,12 @@ Screenshots of the running app (all data is synthetic):
   no `AF_CAN` support, so the optional vcan demo was not built), and not tested against a commercial tool.
 - **UDS is a simulation.** One service (0x22), a small made-up DID table, no sessions, security access or
   "response pending". The order in which error codes are checked is this project's own choice.
+- **Cortex-M is emulated, not hardware.** The self-test runs under QEMU, not on a microcontroller. QEMU does
+  not model cycle timing, so there are no speed, interrupt-latency or power numbers. The linker script
+  describes QEMU's `mps2-an386` memory map (1 MiB code, 256 KiB RAM), not a real part, and there is no CAN
+  controller driver. Sizes depend on `-Os` and this toolchain version. The stack figures are per-function
+  frames from `-fstack-usage`, not a measured worst-case stack depth for a call chain. The `embedded/` files
+  are not covered by cppcheck or clang-tidy.
 - **CI.** The ISO-TP cross-check needs `can-isotp` (in `requirements.txt`); without it CMake skips that test
   and prints a warning.
 
@@ -312,7 +374,8 @@ Screenshots of the running app (all data is synthetic):
 
 Results above were produced on Ubuntu 24.04.5 LTS (kernel 6.18.44), x86-64, with:
 gcc 13.3.0, clang 18.1.3, CMake 3.28.3, Ninja 1.11.1, cppcheck 2.13.0, clang-tidy 18.1.3,
-Python 3.13, cantools 45.3.1, python-can 4.6.1, can-isotp 2.0.7, streamlit 1.68.0 (pinned in `requirements.txt`
+Python 3.13, arm-none-eabi-gcc 13.2.1 (Ubuntu package 15:13.2.rel1-2) with newlib 4.4.0.20231231, QEMU 8.2.2,
+cantools 45.3.1, python-can 4.6.1, can-isotp 2.0.7, streamlit 1.68.0 (pinned in `requirements.txt`
 and `demo/requirements.txt`), Unity v2.6.0 (vendored in `third_party/unity`, MIT).
 
 ## Repository layout
@@ -325,7 +388,9 @@ tools/cansignal/   single-signal inspector CLI
 tools/isotp_trace/ frame-by-frame trace of a simulated UDS request over ISO-TP
 tools/isotp_peer/  text-protocol driver for one ISO-TP link (used by the cross-check)
 tests/             Unity unit tests, cantools cross-check harness
-scripts/           vector generators, golden comparison, ISO-TP cross-check, results, static analysis
+embedded/          Cortex-M4 cross-build: toolchain file, startup, linker script, QEMU self-test
+scripts/           vector generators, golden comparison, ISO-TP cross-check, results, static analysis,
+                   Cortex-M size report
 fuzz/              libFuzzer targets and seed corpus
 examples/          synthetic sample DBC, log and golden CSV
 demo/              Streamlit app
