@@ -8,8 +8,8 @@ Five libFuzzer targets in `fuzz/`, built with clang and AddressSanitizer + UBSan
 | `fuzz_signal` | raw bytes copied into every field of a `can_signal_t` and `can_frame_t` (NaN, infinities, out-of-enum byte orders, `dlc > 8`, huge doubles) | failed calls never modify the frame or output; `get_raw(set_raw(x)) == x`; writing the old raw value back restores the frame; `validate` and `bit_positions` agree; positions are distinct and below 64 |
 | `fuzz_dbc` | arbitrary bytes as DBC text | every accepted signal is valid and decodes on a frame of its message's dlc; failure leaves the database empty; no leaks (LeakSanitizer) |
 | `fuzz_log` | arbitrary bytes as one log line | accepted frames are valid; strings are terminated and within bounds |
-| `fuzz_isotp` | a link configuration, then up to 400 random operations: receive a random frame (bad PCI, short dlc, wrong id, `dlc` 0..10), poll, send (lengths 0..4097), receive with a random buffer size, run the UDS ECU, move the clock (including across the 32-bit wrap) | the link's counters stay consistent (`rx_off <= rx_len <= rx_cap`, offsets inside lengths); `tx_busy`/`rx_ready` agree with the state; every transmitted frame is well formed (id, dlc, PCI fields fit the frame, padded when padding is on); a failed `isotp_receive` consumes nothing; send errors come in the documented order; the ECU's reply starts with `0x62` or `0x7F` |
-| `fuzz_isotp_bus` | two links on the loopback bus; input picks message length, block size, STmin, padding, direction and a per-frame fault plan (drop a frame, flip a bit of the first byte, flip a payload byte) | the bus always goes idle within a bound; with no fault injected the message arrives intact with no error on either side; with faults a delivered message is never longer than `max(sent length, 7)` |
+| `fuzz_isotp` | a link configuration (including the frame size, classic or CAN FD), then up to 400 random operations: receive a random frame (bad PCI, wrong id, `dlc` 0..69 with and without the CAN FD flag, mostly legal lengths), poll, send (lengths 0..4097), receive with a random buffer size, run the UDS ECU, move the clock (including across the 32-bit wrap) | the link's counters stay consistent (`rx_off <= rx_len <= rx_cap`, offsets inside lengths); `tx_busy`/`rx_ready` agree with the state; every transmitted frame is well formed (id, a legal length for its kind, the CAN FD flag matches the configured frame size, PCI fields fit the frame, padding rules followed); a failed `isotp_receive` consumes nothing; send errors come in the documented order; the ECU's reply starts with `0x62` or `0x7F` |
+| `fuzz_isotp_bus` | two links on the loopback bus; input picks message length, block size, STmin, padding, direction, each node's frame size (classic or CAN FD) and a per-frame fault plan (drop a frame, flip a bit of the first byte, flip a payload byte) | the bus always goes idle within a bound; with no fault injected the message arrives intact with no error on either side; with faults a delivered message is never longer than `max(sent length, 7)` |
 
 ## Reproduce
 
@@ -34,15 +34,17 @@ Ubuntu 24.04, clang 18.1.3 (libFuzzer), started from the committed `seeds/` with
 
 | target | executions | cov | ft | crashes / sanitizer reports |
 |---|---|---|---|---|
-| `fuzz_signal` | 5,000,000 | 97 | 233 | 0 |
-| `fuzz_dbc` | 5,000,000 | 209 | 1065 | 0 |
-| `fuzz_log` | 5,000,000 | 66 | 180 | 0 |
-| `fuzz_isotp` | 5,000,000 | 191 | 1272 | 0 |
-| `fuzz_isotp_bus` | 5,000,000 | 123 | 556 | 0 |
+| `fuzz_signal` | 5,000,000 | 98 | 236 | 0 |
+| `fuzz_dbc` | 5,000,000 | 210 | 1065 | 0 (after the harness fix below) |
+| `fuzz_log` | 5,000,000 | 67 | 181 | 0 |
+| `fuzz_isotp` | 5,000,000 | 238 | 1516 | 0 |
+| `fuzz_isotp_bus` | 5,000,000 | 154 | 704 | 0 |
 
-`fuzz_dbc` was run again after the DBC parser gained two changes (skipping `VECTOR__INDEPENDENT_SIG_MSG`, rejecting
-`SIG_VALTYPE_` float signals) and two seeds were added for them; that is the row above. The other rows are from the
-earlier run: their code has not changed since.
+All five targets were run again after CAN FD support was added to ISO-TP (the frame type grew from 16 to 72 bytes
+and the ISO-TP targets now pick a frame size, send CAN FD frames of every legal length, and flag or length
+combinations that are not legal). New seeds in `seeds/isotp` and `seeds/isotp_bus` cover CAN FD receive, escape
+single frames, block-wise sending and mixed frame sizes. On this run `fuzz_dbc` first aborted, and was run again after
+the fix described under Findings.
 
 ## Findings
 
@@ -55,6 +57,12 @@ following single frame set `rx_len` but left `rx_off` at the old message's lengt
 Nothing misbehaved (`rx_off` is only used while receiving, and the next first frame resets it), but it was
 stale internal state. Fixed in `rx_single_frame`; the regression test
 `test_single_frame_after_multi_frame_leaves_consistent_counters` fails without the fix and passes with it.
+
+**The DBC fuzzer aborted once after the CAN FD change, because of its own harness.** `fuzz_dbc` fills a frame with
+`0xA5` before setting its fields, so that any field it forgets shows up. It did not set the new `fd` field, and UBSan
+reported a load of 165 as a `bool` in `can_frame_validate`. The library was not at fault; the harness now sets
+`fd = false`, and `fuzz_dbc` then ran 5,000,000 executions with no report. The lesson for callers is the same: a
+`can_frame_t` must be zeroed or have `fd` set.
 
 **Two other first-run failures were mistakes in my own harnesses, not bugs in the library**, and the
 harnesses were corrected:
