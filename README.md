@@ -163,7 +163,7 @@ Everything below is printed by `scripts/results.sh` (run it to reproduce) on the
 under *Environment*, except the Cortex-M figures, which come from `scripts/cortexm_report.sh`.
 Test data is synthetic.
 
-**Unit tests (Unity):** 115 test functions in 9 suites, all passing; 23 CTest entries in total,
+**Unit tests (Unity):** 118 test functions in 9 suites, all passing; 23 CTest entries in total,
 all passing.
 
 | suite | functions | covers |
@@ -172,7 +172,7 @@ all passing.
 | `test_motorola` | 11 | Motorola decode/encode, wrap rule, layout validity (2,080 valid / 2,016 invalid of 4,096), all layouts round-trip |
 | `test_errors` | 15 | every error code, NaN/inf/huge values, "frame unchanged on error", exhaustive definition sweep |
 | `test_layout` | 4 | `can_signal_bit_positions()` |
-| `test_dbc` | 7 | DBC subset parser, syntax and semantic errors with line numbers |
+| `test_dbc` | 10 | DBC subset parser, syntax and semantic errors with line numbers, Vector's independent-signals pseudo-message, float/double signals rejected |
 | `test_log` | 6 | log line parser, malformed lines, field length limits |
 | `test_status` | 3 | status strings, frame size |
 | `test_isotp` | 34 | ISO-TP on a loopback bus and on a bare link: every length 1..300 and sampled lengths up to 4095, block sizes, STmin, sequence-number wrap, timeouts, lost frames, wait/overflow flow control, malformed frames, 400 random transfers |
@@ -199,6 +199,34 @@ random: 200 synthetic DBC+log pairs, 31924 signal values compared with cantools 
 
 `examples/sample.golden.csv` is the `cantools` output for the sample files; the `candecode_golden`
 CTest compares `candecode --csv` to it byte for byte without needing Python.
+
+**candecode vs cantools on real-world DBC files (public data, synthetic frames):** the 58 `.dbc` files of
+the [commaai/opendbc](https://github.com/commaai/opendbc) project (MIT licensed) at one pinned commit (`3846073c`). They are
+downloaded, not stored in this repository (3.5 MB, SHA-256 manifest in `scripts/opendbc.sha256`). The DBC files
+are real and public; **the CAN frames are generated**: 20 random payloads per message, about a quarter of them with a
+random DLC between 0 and the message length. No vehicle log is involved.
+
+```
+scripts/fetch_opendbc.sh
+python3 scripts/opendbc_check.py --candecode build/tools/candecode/candecode
+```
+
+For each file the script prints one line (accepted, or why not). `candecode` rejects a whole file on its first
+unsupported construct; for the files it accepts, its output is compared row by row with `cantools` + `python-can`:
+
+```
+files: 58   accepted by candecode: 37   rejected by both cantools and candecode: 6   rejected by cantools only: 2   rejected by candecode only: 13
+  candecode-only rejection,  8 files: multiplexed signals
+  candecode-only rejection,  3 files: message dlc > 8 (CAN FD style)
+  candecode-only rejection,  2 files: signal definition libcan rejects (layout, factor or range)
+values compared on accepted files: 249192   mismatches: 0   unclassified: 0
+```
+
+Every rejection is accounted for: 6 files are malformed according to cantools too (invalid message ids or
+syntax), 2 are rejected by cantools but accepted by `candecode`, and the 13 rejected by `candecode` alone are
+listed under Limitations. Running the check against a copy of the code with a deliberate sign-extension bug gave
+12,425 mismatches and exit status 1, so a clean result is not vacuous. The check found one parser gap, fixed
+(see *Bugs found and fixed*).
 
 **ISO-TP vs python-can-isotp 2.0.7** (`python3 scripts/crosscheck_isotp.py`): libcan and the other
 library exchange messages in both directions on a shared virtual clock, over 28 message lengths (1 to 4,095
@@ -287,7 +315,7 @@ Commands, coverage numbers and the fault-injection check are in [docs/fuzzing.md
 across the three files, has no cycles. Line counts: `can.c` 272, `isotp.c` 404, `uds.c` 162
 (`scripts/results.sh` prints them).
 
-### Bug found and fixed
+### Bugs found and fixed
 
 - The DBC parser's integer reader (`parse_uint`) accepted values above its maximum when a
   single digit already exceeded it, so `@2+` was read as a byte order. Found by a unit test,
@@ -296,6 +324,13 @@ across the three files, has no cycles. Line counts: `can.c` 272, `isotp.c` 404, 
   larger than `rx_len`. Harmless in practice (it is only read while receiving), but fixed, with a regression
   test that fails without the fix. The fuzzer's other first-run failures were wrong assumptions in my own
   harnesses, not library bugs (details in [docs/fuzzing.md](docs/fuzzing.md)).
+- Running `candecode` on the opendbc files showed that the DBC parser rejected Vector's pseudo-message
+  `VECTOR__INDEPENDENT_SIG_MSG` (4 of the 58 files), whose id is not a CAN id and which has no bytes. The parser now
+  skips it together with its signals; two regression tests fail without the change.
+- The same review found that `SIG_VALTYPE_` (float and double signals) was ignored, so such a signal would have been
+  decoded as an integer without any warning. No opendbc file uses it, so the data did not expose it; I found it by
+  reading the parser. It is now an error, with a regression test. The float case itself is not cross-checked
+  against `cantools`.
 
 ## Design notes
 
@@ -334,10 +369,20 @@ Screenshots of the running app (all data is synthetic):
 ## Limitations
 
 - **Classic CAN only.** `dlc > 8` is rejected; CAN FD frames in logs are skipped.
-- **DBC subset.** Only `BO_` and `SG_` lines are read. Multiplexed signals, value tables
-  (`VAL_`), attributes, comments, float/double signals (`SIG_VALTYPE_`) and signal groups are not
-  supported (multiplexing is reported as an error). The parser does not check that signals in a
+- **DBC subset.** Only `BO_` and `SG_` lines are read (plus `SIG_VALTYPE_`, to refuse float signals).
+  Value tables (`VAL_`), attributes, comments and signal groups are ignored. Multiplexed signals, float/double signals,
+  messages with `dlc > 8` and duplicate message ids are reported as errors. The parser does not check that signals in a
   message overlap, which `cantools` does.
+- **One unsupported construct rejects the whole file.** On the 58 real opendbc files (see Results) that happened to 13
+  files: 8 use multiplexed signals (`tesla_can.dbc`, `vw_mqb.dbc`, `vw_pq.dbc`, ...), 3 contain messages longer
+  than 8 bytes (CAN FD style: `FORD_CADS_64.dbc`, `ford_lincoln_base_pt.dbc`, `gwm_haval_h6_phev_2024.dbc`), and 2 contain a
+  signal that libcan's validator refuses (`mazda_3_2019.dbc` line 310: a big-endian 30-bit signal at start bit 55 does not
+  fit in 8 bytes; `rivian_primary_actuator.dbc` line 185: range `[0|-10.23]`, minimum above maximum). `cantools` accepts all
+  13. The parser is also more lenient than `cantools` on 2 files (`psa_aee2010_r3.dbc` has a signal named `0_COUNTER`,
+  `toyota_radar_dsu_tssp.dbc` has a stray comment line), which it accepts and `cantools` rejects, so those could not be compared.
+  Float signals are refused but were not exercised by real data (no opendbc file uses `SIG_VALTYPE_`).
+- **Real DBCs, synthetic frames.** The opendbc comparison uses real public DBC files but generated payloads. It shows
+  agreement with `cantools` on those definitions, not that the definitions describe a real vehicle correctly.
 - **Log format.** Only `candump -L` lines. Timestamps are kept as text. Other `candump` output formats
   are not parsed.
 - **Validation is against reference software on synthetic data.** It was not validated against a real
@@ -351,7 +396,7 @@ Screenshots of the running app (all data is synthetic):
 - **Not fuzzed as programs:** the `candecode`, `cansignal`, `isotp_trace` and `isotp_peer` front ends (only
   the parsers and the core library are fuzzed).
 - **CI.** `.github/workflows/ci.yml` defines build/test (gcc, clang), sanitizer, static-analysis,
-  fuzz-smoke and Cortex-M4 (build + QEMU self-test) jobs using the same commands as above; check the repository's Actions tab for current status.
+  fuzz-smoke, Cortex-M4 (build + QEMU self-test) and opendbc (downloads the pinned files) jobs using the same commands as above; check the repository's Actions tab for current status.
 - **ISO-TP scope.** Classic CAN only, normal addressing (one CAN id per direction), messages of 1 to 4,095
   bytes. Not implemented: CAN FD, extended and mixed addressing, the 32-bit length escape, the N_As/N_Ar
   timers. STmin of 100 to 900 microseconds is rounded up to 1 ms. It was written from public descriptions of
@@ -388,9 +433,10 @@ tools/cansignal/   single-signal inspector CLI
 tools/isotp_trace/ frame-by-frame trace of a simulated UDS request over ISO-TP
 tools/isotp_peer/  text-protocol driver for one ISO-TP link (used by the cross-check)
 tests/             Unity unit tests, cantools cross-check harness
+data/              downloaded opendbc files (git-ignored, created by scripts/fetch_opendbc.sh)
 embedded/          Cortex-M4 cross-build: toolchain file, startup, linker script, QEMU self-test
 scripts/           vector generators, golden comparison, ISO-TP cross-check, results, static analysis,
-                   Cortex-M size report
+                   Cortex-M size report, opendbc download and check
 fuzz/              libFuzzer targets and seed corpus
 examples/          synthetic sample DBC, log and golden CSV
 demo/              Streamlit app

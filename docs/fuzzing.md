@@ -35,10 +35,14 @@ Ubuntu 24.04, clang 18.1.3 (libFuzzer), started from the committed `seeds/` with
 | target | executions | cov | ft | crashes / sanitizer reports |
 |---|---|---|---|---|
 | `fuzz_signal` | 5,000,000 | 97 | 233 | 0 |
-| `fuzz_dbc` | 5,000,000 | 197 | 960 | 0 |
+| `fuzz_dbc` | 5,000,000 | 209 | 1065 | 0 |
 | `fuzz_log` | 5,000,000 | 66 | 180 | 0 |
 | `fuzz_isotp` | 5,000,000 | 191 | 1272 | 0 |
 | `fuzz_isotp_bus` | 5,000,000 | 123 | 556 | 0 |
+
+`fuzz_dbc` was run again after the DBC parser gained two changes (skipping `VECTOR__INDEPENDENT_SIG_MSG`, rejecting
+`SIG_VALTYPE_` float signals) and two seeds were added for them; that is the row above. The other rows are from the
+earlier run: their code has not changed since.
 
 ## Findings
 
