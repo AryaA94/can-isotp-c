@@ -253,9 +253,9 @@ static uint16_t ask(const uint8_t *req, uint16_t rl)
     OK(isotp_send(&bus.node[0], req, rl, bus.now));
     run_ecu(20000);
     TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&bus.node[0], got, sizeof got, &n));
-    return n;
+    return (uint16_t)n; /* got holds 4095 bytes, so n fits */
 }
 
 static void test_vin_over_the_bus_is_one_first_frame_and_two_consecutive_frames(void)

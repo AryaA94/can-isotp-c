@@ -14,7 +14,8 @@
 static sim_bus_t       bus;
 static uint8_t         rxa[4095], rxb[4095];
 static isotp_config_t  ca, cb;
-static uint8_t         msg[4095], got[4095];
+static uint8_t         msg[20000], got[20000];
+static uint8_t         big_a[20000], big_b[20000]; /* receive buffers for messages above 4095 bytes */
 
 #define OK(x) TEST_ASSERT_EQUAL_INT(ISOTP_OK, (x))
 
@@ -31,7 +32,7 @@ static void start(void)
     OK(sim_init(&bus, &ca, rxa, (uint16_t)sizeof rxa, &cb, rxb, (uint16_t)sizeof rxb));
 }
 
-static void fill(uint8_t *p, uint16_t len, unsigned seed)
+static void fill(uint8_t *p, uint32_t len, unsigned seed)
 {
     for (unsigned i = 0; i < len; i++) {
         p[i] = (uint8_t)(seed * 31U + i * 7U + (i >> 8));
@@ -44,17 +45,17 @@ static unsigned ceil_div(unsigned a, unsigned b)
 }
 
 /* node `from` sends `len` bytes; the peer must receive exactly the same bytes. */
-static void transfer_ok(unsigned from, uint16_t len, unsigned seed)
+static void transfer_ok(unsigned from, uint32_t len, unsigned seed)
 {
     fill(msg, len, seed);
     OK(isotp_send(&bus.node[from], msg, len, bus.now));
     sim_run_until_quiet(&bus, 10000U);
     TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
     TEST_ASSERT_FALSE(isotp_tx_busy(&bus.node[from]));
-    uint16_t n = 0;
+    uint32_t n = 0;
     memset(got, 0, sizeof got);
-    OK(isotp_receive(&bus.node[1U - from], got, (uint16_t)sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(len, n);
+    OK(isotp_receive(&bus.node[1U - from], got, (uint32_t)sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(len, n);
     TEST_ASSERT_EQUAL_MEMORY(msg, got, len);
 }
 
@@ -221,12 +222,12 @@ static void test_full_duplex_both_directions_at_once(void)
     OK(isotp_send(&bus.node[1], m2, 600, 0));
     sim_run_until_quiet(&bus, 10000U);
     TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&bus.node[1], got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(300, n);
+    TEST_ASSERT_EQUAL_UINT32(300, n);
     TEST_ASSERT_EQUAL_MEMORY(msg, got, 300);
     OK(isotp_receive(&bus.node[0], got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(600, n);
+    TEST_ASSERT_EQUAL_UINT32(600, n);
     TEST_ASSERT_EQUAL_MEMORY(m2, got, 600);
 }
 
@@ -339,9 +340,9 @@ static void test_receiver_overflow_is_reported_to_sender(void)
     fill(msg, 100, 2);
     OK(isotp_send(&bus.node[0], msg, 100, bus.now));
     sim_run_until_quiet(&bus, 2000);
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&bus.node[1], got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(100, n);
+    TEST_ASSERT_EQUAL_UINT32(100, n);
 }
 
 /* ---------------------------------------------------------------- bare-link tests */
@@ -498,7 +499,7 @@ static void test_malformed_frames_return_errors_and_change_nothing(void)
     const uint8_t sf8[8] = {0x08, 1, 2, 3, 4, 5, 6, 7};       /* SF length 8: impossible on classic CAN */
     const uint8_t sf5[3] = {0x05, 1, 2};                      /* says 5 bytes, frame holds 2 */
     const uint8_t ff7[8] = {0x10, 0x07, 1, 2, 3, 4, 5, 6};    /* FF for 7 bytes: must be an SF */
-    const uint8_t ff0[8] = {0x10, 0x00, 1, 2, 3, 4, 5, 6};
+    const uint8_t ff0[8] = {0x10, 0x00, 0, 0, 0x0F, 0xFF, 5, 6}; /* escape used for 4095: not allowed */
     const uint8_t ffs[5] = {0x10, 0x20, 1, 2, 3};             /* FF shorter than 8 bytes */
     const uint8_t unk[8] = {0x40, 0, 0, 0, 0, 0, 0, 0};
     const uint8_t unk2[1] = {0xF0};
@@ -555,9 +556,9 @@ static void test_single_frame_interrupts_multi_frame_reception(void)
     TEST_ASSERT_TRUE(have);
     feed(3, sf, ISOTP_OK); /* the SF replaces the multi-frame message */
     feed(8, cf, ISOTP_OK); /* stray CF: ignored */
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(2, n);
+    TEST_ASSERT_EQUAL_UINT32(2, n);
     TEST_ASSERT_EQUAL_HEX8(0xAA, got[0]);
     TEST_ASSERT_EQUAL_HEX8(0xBB, got[1]);
 }
@@ -568,9 +569,9 @@ static void test_message_overrun_is_reported_and_old_message_kept(void)
     const uint8_t a[2] = {0x01, 0x11}, b[2] = {0x01, 0x22};
     feed(2, a, ISOTP_OK);
     feed(2, b, ISOTP_ERR_RX_OVERRUN);
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(1, n);
+    TEST_ASSERT_EQUAL_UINT32(1, n);
     TEST_ASSERT_EQUAL_HEX8(0x11, got[0]);
     feed(2, b, ISOTP_OK); /* free again */
 }
@@ -584,35 +585,34 @@ static void test_single_frame_after_multi_frame_leaves_consistent_counters(void)
     feed(8, ff, ISOTP_OK);
     feed(8, cf1, ISOTP_OK);
     feed(8, cf2, ISOTP_OK);
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(20, n);
+    TEST_ASSERT_EQUAL_UINT32(20, n);
     const uint8_t sf[4] = {0x03, 0xA1, 0xA2, 0xA3};
     feed(4, sf, ISOTP_OK);
     TEST_ASSERT_TRUE(L.rx_off <= L.rx_len);
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(3, n);
+    TEST_ASSERT_EQUAL_UINT32(3, n);
 }
 
 static void test_receive_buffer_too_small_keeps_message(void)
 {
     link_init();
-    uint16_t n = 0;
+    uint32_t n = 0;
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NO_MESSAGE, isotp_receive(&L, got, sizeof got, &n));
     const uint8_t sf[4] = {0x03, 1, 2, 3};
     feed(4, sf, ISOTP_OK);
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_receive(&L, got, 2, &n));
     TEST_ASSERT_TRUE(isotp_rx_ready(&L));
     OK(isotp_receive(&L, got, 3, &n));
-    TEST_ASSERT_EQUAL_UINT16(3, n);
+    TEST_ASSERT_EQUAL_UINT32(3, n);
 }
 
 static void test_send_argument_checks(void)
 {
     link_init();
-    fill(msg, 4095, 1); /* send(4096) must fail on the length alone, before reading any data */
+    fill(msg, 4095, 1); /* send(0) must fail on the length alone, before reading any data */
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send(&L, msg, 0, 0));
-    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send(&L, msg, 4096, 0));
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_send(&L, NULL, 5, 0));
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_send(NULL, msg, 5, 0));
     OK(isotp_send(&L, msg, 4095, 0));
@@ -624,7 +624,7 @@ static void test_send_argument_checks(void)
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_poll(&L, 0, &f, NULL));
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_on_frame(NULL, &f, 0));
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_on_frame(&L, NULL, 0));
-    uint16_t n;
+    uint32_t n;
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive(&L, NULL, 5, &n));
 }
 
@@ -714,9 +714,9 @@ static void test_first_frame_while_message_unread_is_an_overrun(void)
     feed(2, sf, ISOTP_OK);
     const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6}; /* FF announcing 20 bytes */
     feed(8, ff, ISOTP_ERR_RX_OVERRUN);
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(1, n);
+    TEST_ASSERT_EQUAL_UINT32(1, n);
     TEST_ASSERT_EQUAL_HEX8(0x42, got[0]);
 }
 
@@ -771,7 +771,7 @@ static void test_every_null_argument_and_config_field_is_checked_alone(void)
     isotp_config_t c;
     isotp_link_t   l;
     uint8_t        buf[16];
-    uint16_t       n = 0;
+    uint32_t       n = 0;
 
     OK(isotp_config_default(&c, 0x100, 0x200));
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_init(&l, NULL, buf, sizeof buf));
@@ -832,9 +832,9 @@ static void test_fd_frame_capacities(void)
         sim_run_until_quiet(&bus, 100);
         TEST_ASSERT_EQUAL_UINT(1, bus.n_trace);
         TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, 0, PCI_SF));
-        uint16_t n = 0;
+        uint32_t n = 0;
         OK(isotp_receive(&bus.node[1], got, sizeof got, &n));
-        TEST_ASSERT_EQUAL_UINT16(sf_cap, n);
+        TEST_ASSERT_EQUAL_UINT32(sf_cap, n);
         /* one byte more needs a first frame */
         start();
         OK(isotp_send(&bus.node[0], msg, (uint16_t)(sf_cap + 1U), bus.now));
@@ -1002,16 +1002,16 @@ static void test_fd_received_single_frame_rules(void)
     d[0] = 0x00; d[1] = 10; /* escape SF of 10 bytes in a 12-byte frame */
     f = mkfd(12, d);
     TEST_ASSERT_EQUAL_INT(ISOTP_OK, isotp_on_frame(&L, &f, 0));
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(10, n);
+    TEST_ASSERT_EQUAL_UINT32(10, n);
     TEST_ASSERT_EQUAL_HEX8(0xAA, got[9]);
 
     d[1] = 62; /* the longest in a 64-byte frame */
     f    = mkfd(64, d);
     OK(isotp_on_frame(&L, &f, 0));
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(62, n);
+    TEST_ASSERT_EQUAL_UINT32(62, n);
 
     d[1] = 63; /* one too many for the frame */
     f    = mkfd(64, d);
@@ -1062,8 +1062,8 @@ static void test_fd_received_first_frame_rules(void)
     d[0] = 0x10; d[1] = 0xFF;
     can_frame_t f = mkf(0x7E0, 6, d);
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
-    /* a 12-bit length of 0 is the 32-bit escape: not supported */
-    d[1] = 0;
+    /* a 12-bit length of 0 is the 32-bit escape; it may not carry a length the 12-bit field could hold */
+    d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0x0F; d[5] = 0xFF; /* 4095 */
     f    = mkfd(64, d);
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 0));
 }
@@ -1100,9 +1100,9 @@ static void test_fd_received_consecutive_frame_size_rules(void)
     d[0] = 0x22; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 2));
     d[0] = 0x23; f = mkfd(12, d); OK(isotp_on_frame(&L, &f, 3)); /* 9 bytes needed, 12 is legal */
     TEST_ASSERT_TRUE(isotp_rx_ready(&L));
-    uint16_t n = 0;
+    uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
-    TEST_ASSERT_EQUAL_UINT16(100, n);
+    TEST_ASSERT_EQUAL_UINT32(100, n);
 
     /* the last CF too short for its data */
     link_init();
@@ -1177,6 +1177,121 @@ static void test_fd_random_transfers_with_random_settings(void)
 }
 
 
+/* ---------------------------------------------------------------- 32-bit length escape */
+static void start_big(void)
+{
+    OK(sim_init(&bus, &ca, big_a, (uint32_t)sizeof big_a, &cb, big_b, (uint32_t)sizeof big_b));
+}
+
+static void test_escape_first_frame_bytes_at_the_4095_boundary(void)
+{
+    /* 4095 still fits the 12-bit field: 1F FF, then 6 data bytes */
+    start_big();
+    fill(msg, 4096, 2);
+    OK(isotp_send(&bus.node[0], msg, 4095, 0));
+    sim_step(&bus);
+    const can_frame_t *f = &bus.trace[0].frame;
+    TEST_ASSERT_EQUAL_HEX8(0x1F, f->data[0]);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, f->data[1]);
+    TEST_ASSERT_EQUAL_MEMORY(msg, &f->data[2], 6);
+    /* 4096 needs the escape: 10 00, length 00 00 10 00 big-endian, then 8 - 6 = 2 data bytes */
+    start_big();
+    OK(isotp_send(&bus.node[0], msg, 4096, 0));
+    sim_step(&bus);
+    const uint8_t hdr[6] = {0x10, 0x00, 0x00, 0x00, 0x10, 0x00};
+    TEST_ASSERT_EQUAL_MEMORY(hdr, f->data, 6);
+    TEST_ASSERT_EQUAL_MEMORY(msg, &f->data[6], 2);
+    TEST_ASSERT_EQUAL_UINT8(8, f->dlc);
+}
+
+static void test_escape_transfers_for_every_frame_size(void)
+{
+    /* FF carries dl - 6 bytes with the escape, every CF dl - 1 */
+    const uint32_t lens[] = {4096, 4097, 5000, 8191, 8192, 12345, 20000};
+    for (unsigned i = 0; i < N_ALL_DL; i++) {
+        const unsigned dl = all_dls[i];
+        ca.tx_dl = cb.tx_dl = (uint8_t)dl;
+        for (unsigned pad = 0; pad < 2; pad++) {
+            ca.pad_enabled = cb.pad_enabled = pad != 0;
+            for (unsigned k = 0; k < sizeof lens / sizeof lens[0]; k++) {
+                start_big();
+                transfer_ok(k & 1U, lens[k], k + i);
+                const unsigned from = k & 1U;
+                TEST_ASSERT_EQUAL_UINT(1, sim_count(&bus, from, PCI_FF));
+                TEST_ASSERT_EQUAL_UINT(ceil_div(lens[k] - (dl - 6U), dl - 1U), sim_count(&bus, from, PCI_CF));
+            }
+        }
+    }
+}
+
+static void test_escape_between_peers_with_different_frame_sizes(void)
+{
+    for (unsigned a = 0; a < N_ALL_DL; a++) {
+        for (unsigned b = 0; b < N_ALL_DL; b++) {
+            ca.tx_dl = all_dls[a];
+            cb.tx_dl = all_dls[b];
+            start_big();
+            transfer_ok(0, 6000, a);
+            start_big();
+            transfer_ok(1, 6000, b + 9U);
+        }
+    }
+}
+
+static void test_escape_message_larger_than_the_buffer_is_refused_with_overflow(void)
+{
+    link_init(); /* lbuf holds 4095 bytes */
+    const uint8_t ff[8] = {0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 1, 2}; /* 4096 bytes */
+    feed(8, ff, ISOTP_ERR_RX_OVERFLOW);
+    bool        have = false;
+    can_frame_t fc   = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x32, fc.data[0]); /* FC overflow */
+    /* the largest 32-bit length is also just an overflow, not a crash */
+    const uint8_t huge[8] = {0x10, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 1, 2};
+    feed(8, huge, ISOTP_ERR_RX_OVERFLOW);
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, L.rx_state);
+}
+
+static void test_escape_received_on_a_bare_link(void)
+{
+    /* a 64-byte CAN FD escape FF for 5000 bytes: 58 data bytes, then CFs of 63 */
+    static uint8_t     buf[6000];
+    static isotp_link_t lk;
+    OK(isotp_init(&lk, &cb, buf, sizeof buf));
+    uint8_t d[64];
+    for (unsigned i = 0; i < 64; i++) d[i] = (uint8_t)(0x40U + i);
+    d[0] = 0x10; d[1] = 0x00; d[2] = 0x00; d[3] = 0x00; d[4] = 0x13; d[5] = 0x88; /* 5000 */
+    can_frame_t f = mkfd(64, d);
+    OK(isotp_on_frame(&lk, &f, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_RECEIVING, lk.rx_state);
+    TEST_ASSERT_EQUAL_UINT32(5000, lk.rx_len);
+    TEST_ASSERT_EQUAL_UINT32(58, lk.rx_off);
+    TEST_ASSERT_EQUAL_HEX8(0x46, buf[0]); /* first data byte is frame byte 6 */
+    /* an escape FF in a frame shorter than 8 bytes has no room for the length */
+    OK(isotp_init(&lk, &cb, buf, sizeof buf));
+    f = mkf(0x7E0, 6, d);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&lk, &f, 0));
+}
+
+static void test_receive_buffer_limits_long_messages(void)
+{
+    /* the receiver's buffer, not the protocol, is the limit: 20000 bytes fit a 20000-byte buffer and are refused by a 10000-byte one */
+    start_big();
+    transfer_ok(0, 20000, 4);
+    start_big();
+    fill(msg, 20000, 5);
+    OK(isotp_send(&bus.node[0], msg, 20000, 0));
+    static uint8_t small[10000];
+    isotp_link_t   rx;
+    OK(isotp_init(&rx, &cb, small, sizeof small));
+    bool        have = false;
+    can_frame_t f;
+    OK(isotp_poll(&bus.node[0], 0, &f, &have));
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_RX_OVERFLOW, isotp_on_frame(&rx, &f, 0));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1235,5 +1350,11 @@ int main(void)
     RUN_TEST(test_fd_config_validation);
     RUN_TEST(test_fd_ids_extended_and_fd_flag_on_every_frame);
     RUN_TEST(test_fd_random_transfers_with_random_settings);
+    RUN_TEST(test_escape_first_frame_bytes_at_the_4095_boundary);
+    RUN_TEST(test_escape_transfers_for_every_frame_size);
+    RUN_TEST(test_escape_between_peers_with_different_frame_sizes);
+    RUN_TEST(test_escape_message_larger_than_the_buffer_is_refused_with_overflow);
+    RUN_TEST(test_escape_received_on_a_bare_link);
+    RUN_TEST(test_receive_buffer_limits_long_messages);
     return UNITY_END();
 }

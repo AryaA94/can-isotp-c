@@ -55,7 +55,7 @@ typedef enum {
 typedef struct {
     const uint8_t *data;
     uint16_t       did;
-    uint16_t       len; /**< 1..4092 (a reply is 1 + 2 + len bytes and ISO-TP carries 4095) */
+    uint16_t       len; /**< 1..4092 (a reply is 1 + 2 + len bytes; this simulation caps a reply at 4095) */
 } uds_did_t;
 
 typedef struct {

@@ -3,10 +3,11 @@
  * @brief ISO-TP (ISO 15765-2 style) transport for classic CAN and CAN FD: single-frame and
  *        multi-frame segmentation / reassembly with flow control.
  *
- * Scope: normal addressing (one CAN id per direction), messages of 1..4095 bytes, classic CAN
- * frames (8 bytes) and CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this
- * link sends (8 = classic, the default); received frames of either kind are always accepted.
- * Not implemented: extended or mixed addressing, the 32-bit length escape, the CAN FD
+ * Scope: normal addressing (one CAN id per direction), messages of 1 to 2^32 - 1 bytes (lengths
+ * above 4095 use the 32-bit length escape in the first frame), classic CAN frames (8 bytes) and
+ * CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this link sends (8 = classic,
+ * the default); received frames of either kind are always accepted. The receive buffer the
+ * caller provides limits what can be received. Not implemented: extended or mixed addressing, the CAN FD
  * bit-rate-switch flag, and the N_As / N_Ar bus-level confirmation timers. Written from public
  * descriptions of the protocol, not from the (paid) standard text. Cross-checked against the
  * python-can-isotp library (scripts/crosscheck_isotp.py); not tested on real hardware or
@@ -28,7 +29,7 @@
 extern "C" {
 #endif
 
-#define ISOTP_MAX_MESSAGE 4095U /**< largest message with the 12-bit length field */
+#define ISOTP_FF_DL_12BIT_MAX 4095U /**< largest length the 12-bit first-frame field holds; longer uses the escape */
 #define ISOTP_SF_MAX_DATA 7U    /**< largest single-frame payload on classic CAN */
 #define ISOTP_DL_CLASSIC 8U     /**< cfg.tx_dl for classic CAN frames (the default) */
 
@@ -37,7 +38,7 @@ typedef enum {
     ISOTP_ERR_NULL_ARG,
     ISOTP_ERR_INVALID_CONFIG,
     ISOTP_ERR_BUSY,            /**< isotp_send() while a send is in progress */
-    ISOTP_ERR_INVALID_LENGTH,  /**< message length 0 or > 4095, or output buffer too small */
+    ISOTP_ERR_INVALID_LENGTH,  /**< message length 0, or output buffer too small */
     ISOTP_ERR_INVALID_FRAME,   /**< malformed frame: bad PCI, dlc too short, bad length field */
     ISOTP_ERR_WRONG_SN,        /**< consecutive frame out of sequence; reception aborted */
     ISOTP_ERR_TIMEOUT_BS,      /**< sender: no flow control frame in time; send aborted */
@@ -73,12 +74,12 @@ typedef struct {
     isotp_config_t   cfg;
     isotp_tx_state_t tx_state;
     const uint8_t   *tx_data;  /**< caller's buffer, must stay valid until the send ends */
-    uint16_t         tx_len, tx_off;
+    uint32_t         tx_len, tx_off;
     uint8_t          tx_sn, tx_bs, tx_bs_left, tx_stmin_ms, tx_wft;
     uint32_t         tx_deadline, tx_next_cf;
     isotp_rx_state_t rx_state;
     uint8_t         *rx_buf;
-    uint16_t         rx_cap, rx_len, rx_off;
+    uint32_t         rx_cap, rx_len, rx_off;
     uint8_t          rx_sn, rx_block;
     uint8_t          rx_dl; /**< frame data length of the first frame of the message being received */
     uint32_t         rx_deadline;
@@ -91,16 +92,16 @@ const char *isotp_strerror(isotp_status_t status);
 /** Fill `cfg` with defaults: BS 0, STmin 0, N_Bs = N_Cr = 1000 ms, WFTmax 10, padding with 0xCC. */
 isotp_status_t isotp_config_default(isotp_config_t *cfg, uint32_t tx_id, uint32_t rx_id);
 
-/** Validate cfg and bind the receive buffer (rx_cap bytes, 1..4095 usable). */
+/** Validate cfg and bind the receive buffer (rx_cap >= 1 bytes; longer messages are refused). */
 isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t *rx_buf,
-                          uint16_t rx_cap);
+                          uint32_t rx_cap);
 
 /**
- * Start sending a message of 1..4095 bytes. The data is NOT copied: keep the buffer
+ * Start sending a message of 1 to 2^32 - 1 bytes. The data is NOT copied: keep the buffer
  * valid and unchanged until isotp_tx_busy() is false. Errors: NULL_ARG, INVALID_LENGTH, BUSY,
  * checked in that order (a bad length is reported even while a send is in progress).
  */
-isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint16_t len, uint32_t now_ms);
+isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len, uint32_t now_ms);
 
 /**
  * Feed one received CAN frame. Frames for other ids are ignored (returns ISOTP_OK).
@@ -116,7 +117,7 @@ isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint
 isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame);
 
 /** Copy a completed message into `out` and free the receive buffer. */
-isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint16_t out_cap, uint16_t *len);
+isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint32_t out_cap, uint32_t *len);
 
 /** True while a message is being sent. */
 bool isotp_tx_busy(const isotp_link_t *link);

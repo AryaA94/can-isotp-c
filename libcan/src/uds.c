@@ -2,7 +2,8 @@
 
 #include <string.h>
 
-#define UDS_MAX_DID_DATA (ISOTP_MAX_MESSAGE - 3U)
+#define UDS_MAX_RESPONSE 4095U /* this simulation caps a reply at 4095 bytes (the 12-bit ISO-TP length) */
+#define UDS_MAX_DID_DATA (UDS_MAX_RESPONSE - 3U)
 
 const char *uds_strerror(uds_status_t status)
 {
@@ -22,7 +23,7 @@ uds_status_t uds_ecu_init(uds_ecu_t *ecu, const uds_did_t *dids, uint16_t n_dids
     if (ecu == NULL || req == NULL || resp == NULL || (n_dids > 0U && dids == NULL)) {
         return UDS_ERR_NULL_ARG;
     }
-    if (req_cap == 0U || resp_cap < 3U || resp_cap > ISOTP_MAX_MESSAGE) {
+    if (req_cap == 0U || resp_cap < 3U || resp_cap > UDS_MAX_RESPONSE) {
         return UDS_ERR_INVALID_CONFIG;
     }
     for (uint16_t i = 0; i < n_dids; i++) {
@@ -137,14 +138,15 @@ uds_status_t uds_ecu_service(uds_ecu_t *ecu, isotp_link_t *link, uint32_t now_ms
     if (!isotp_rx_ready(link) || isotp_tx_busy(link)) {
         return UDS_OK; /* nothing to do yet; a waiting request stays queued in the link */
     }
-    uint16_t       req_len = 0;
-    isotp_status_t st      = isotp_receive(link, ecu->req, ecu->req_cap, &req_len);
+    uint32_t       got     = 0;
+    isotp_status_t st      = isotp_receive(link, ecu->req, ecu->req_cap, &got);
     if (st != ISOTP_OK) {
         ecu->last_transport = st;
         return UDS_ERR_TRANSPORT;
     }
     uint16_t     resp_len = 0;
-    uds_status_t us       = uds_handle_request(ecu, ecu->req, req_len, &resp_len);
+    /* got <= req_cap, a uint16_t, because isotp_receive() copies at most req_cap bytes */
+    uds_status_t us       = uds_handle_request(ecu, ecu->req, (uint16_t)got, &resp_len);
     if (us != UDS_OK) {
         return us;
     }
