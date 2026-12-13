@@ -304,6 +304,26 @@ static void test_exhaustive_definition_space_is_safe(void)
     }
 }
 
+/* Each rejection rule of can_signal_validate() on its own: one bad field, everything else valid. */
+static void test_each_bad_field_alone_invalidates_the_signal(void)
+{
+    can_signal_t good = make_sig(0, 8, I, false, 1.0, 0.0);
+    TEST_ASSERT_EQUAL_INT(CAN_OK, can_signal_validate(&good));
+
+    can_signal_t s;
+    s = good; s.factor = TEST_NAN;  TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.factor = TEST_INF;  TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.factor = 0.0;       TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.offset = TEST_NAN;  TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.offset = -TEST_INF; TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.min = TEST_NAN;     TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.min = -TEST_INF;    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.max = TEST_NAN;     TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.max = TEST_INF;     TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.min = 5.0; s.max = 1.0; TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_SIGNAL, can_signal_validate(&s));
+    s = good; s.min = 1.0; s.max = 1.0; TEST_ASSERT_EQUAL_INT(CAN_OK, can_signal_validate(&s)); /* min == max is "no limit" */
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -311,6 +331,7 @@ int main(void)
     RUN_TEST(test_invalid_frames);
     RUN_TEST(test_invalid_definitions);
     RUN_TEST(test_invalid_definition_blocks_every_operation);
+    RUN_TEST(test_each_bad_field_alone_invalidates_the_signal);
     RUN_TEST(test_dlc_too_short_intel_and_motorola);
     RUN_TEST(test_dlc_too_short_does_not_touch_frame);
     RUN_TEST(test_bytes_past_dlc_are_ignored);
