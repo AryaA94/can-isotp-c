@@ -3,10 +3,12 @@
  * stdout per command. It exists so scripts/crosscheck_isotp.py can connect the link to an
  * independent ISO-TP implementation. Time is supplied by the caller (milliseconds).
  *
- *   INIT <tx_id hex> <rx_id hex> <block_size> <stmin> <pad 0|1> <rx_cap>   -> OK | ERR <name>
+ *   INIT <tx_id hex> <rx_id hex> <block_size> <stmin> <pad 0|1> <rx_cap> [tx_dl]  -> OK | ERR <name>
+ *        (tx_dl: frame size, 8 = classic CAN (default), 12..64 = CAN FD)
  *   SEND <hex payload>                                                      -> OK | ERR <name>
- *   FRAME <now_ms> <id hex> <hex data, or - for none>                       -> OK | ERR <name>
- *   POLL <now_ms>                    -> FRAME <id hex> <hex data> | NONE | ERR <name>
+ *   FRAME <now_ms> <id hex> <hex data, or - for none> [fd 0|1]              -> OK | ERR <name>
+ *        (fd defaults to 1 when the data is longer than 8 bytes, else 0)
+ *   POLL <now_ms>            -> FRAME <id hex> <hex data> <fd 0|1> | NONE | ERR <name>
  *   RECV                                                                    -> MSG <hex> | NONE
  *   STATE                                          -> TX <0|1> RX <0|1>
  * Anything malformed -> ERR usage.
@@ -77,17 +79,18 @@ int main(void)
 {
     static char line[LINE_MAX_LEN + 2U];
     while (fgets(line, sizeof line, stdin) != NULL) {
-        char *tok[8] = {0};
+        char *tok[9] = {0};
         int   nt     = 0;
-        for (char *p = strtok(line, " \r\n"); p != NULL && nt < 8; p = strtok(NULL, " \r\n")) {
+        for (char *p = strtok(line, " \r\n"); p != NULL && nt < 9; p = strtok(NULL, " \r\n")) {
             tok[nt++] = p;
         }
         const char *cmd = nt > 0 ? tok[0] : "";
-        if (strcmp(cmd, "INIT") == 0 && nt == 7) {
-            unsigned long txid, rxid, bs, stmin, pad, cap;
+        if (strcmp(cmd, "INIT") == 0 && (nt == 7 || nt == 8)) {
+            unsigned long txid, rxid, bs, stmin, pad, cap, dl = ISOTP_DL_CLASSIC;
             if (parse_num(tok[1], 16, 0x1FFFFFFFUL, &txid) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &rxid) ||
                 parse_num(tok[3], 10, 255, &bs) || parse_num(tok[4], 10, 255, &stmin) ||
-                parse_num(tok[5], 10, 1, &pad) || parse_num(tok[6], 10, ISOTP_MAX_MESSAGE, &cap)) {
+                parse_num(tok[5], 10, 1, &pad) || parse_num(tok[6], 10, ISOTP_MAX_MESSAGE, &cap) ||
+                (nt == 8 && parse_num(tok[7], 10, CAN_FD_MAX_DLC, &dl))) {
                 puts("ERR usage");
             } else {
                 isotp_config_t cfg;
@@ -96,6 +99,7 @@ int main(void)
                     cfg.block_size  = (uint8_t)bs;
                     cfg.stmin       = (uint8_t)stmin;
                     cfg.pad_enabled = pad != 0UL;
+                    cfg.tx_dl       = (uint8_t)dl;
                     st = isotp_init(&link_state, &cfg, rx_storage, (uint16_t)cap);
                 }
                 ready = st == ISOTP_OK;
@@ -110,16 +114,18 @@ int main(void)
             } else {
                 reply_status(isotp_send(&link_state, tx_storage, (uint16_t)n, 0));
             }
-        } else if (strcmp(cmd, "FRAME") == 0 && nt == 4) {
-            unsigned long now, id;
+        } else if (strcmp(cmd, "FRAME") == 0 && (nt == 4 || nt == 5)) {
+            unsigned long now, id, fd = 2UL;
             can_frame_t   f;
             memset(&f, 0, sizeof f);
             const int n = parse_hex(tok[3], f.data, sizeof f.data);
-            if (parse_num(tok[1], 10, 0xFFFFFFFFUL, &now) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &id) || n < 0) {
+            if (parse_num(tok[1], 10, 0xFFFFFFFFUL, &now) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &id) || n < 0 ||
+                (nt == 5 && parse_num(tok[4], 10, 1, &fd))) {
                 puts("ERR usage");
             } else {
                 f.id  = (uint32_t)id;
                 f.dlc = (uint8_t)n;
+                f.fd  = fd == 2UL ? n > (int)CAN_MAX_DLC : fd == 1UL;
                 reply_status(isotp_on_frame(&link_state, &f, (uint32_t)now));
             }
         } else if (strcmp(cmd, "POLL") == 0 && nt == 2) {
@@ -136,7 +142,7 @@ int main(void)
                 } else if (have) {
                     printf("FRAME %X ", (unsigned)f.id);
                     print_hex(f.data, f.dlc);
-                    putchar('\n');
+                    printf(" %d\n", f.fd ? 1 : 0);
                 } else {
                     puts("NONE");
                 }
