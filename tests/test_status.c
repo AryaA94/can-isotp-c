@@ -28,34 +28,34 @@ static void test_frame_is_classic_can_sized(void)
 
 /* The headers promise a non-NULL string for every status: check each one is real (not the
  * "unknown status" fallback), non-empty and different from all the others in its module. */
-#define CHECK_STRINGS(fn, first, last, unknown_code)                                           \
-    do {                                                                                       \
-        for (int a = (int)(first); a <= (int)(last); a++) {                                    \
-            const char *sa = fn(a);                                                            \
-            TEST_ASSERT_NOT_NULL(sa);                                                          \
-            TEST_ASSERT_TRUE(sa[0] != '\0');                                                   \
-            TEST_ASSERT_TRUE(strcmp(sa, "unknown status") != 0);                               \
-            for (int b = a + 1; b <= (int)(last); b++) {                                       \
-                TEST_ASSERT_TRUE(strcmp(sa, fn(b)) != 0);                                      \
-            }                                                                                  \
-        }                                                                                      \
-        TEST_ASSERT_NOT_NULL(fn(unknown_code));                                                \
-        TEST_ASSERT_EQUAL_STRING("unknown status", fn(unknown_code));                          \
+#define CHECK_STRINGS(fn, type, first, last, unknown_code)                                        \
+    do {                                                                                          \
+        for (int a = (int)(first); a <= (int)(last); a++) {                                       \
+            const char *sa = fn((type)a);                                                         \
+            TEST_ASSERT_NOT_NULL(sa);                                                             \
+            TEST_ASSERT_TRUE(sa[0] != '\0');                                                      \
+            TEST_ASSERT_TRUE(strcmp(sa, "unknown status") != 0);                                  \
+            for (int b = a + 1; b <= (int)(last); b++) {                                          \
+                TEST_ASSERT_TRUE(strcmp(sa, fn((type)b)) != 0);                                   \
+            }                                                                                     \
+        }                                                                                         \
+        TEST_ASSERT_NOT_NULL(fn((type)(unknown_code)));                                           \
+        TEST_ASSERT_EQUAL_STRING("unknown status", fn((type)(unknown_code)));                     \
     } while (0)
 
 static void test_every_can_status_has_its_own_string(void)
 {
-    CHECK_STRINGS(can_strerror, CAN_OK, CAN_ERR_OUT_OF_RANGE, 12345);
+    CHECK_STRINGS(can_strerror, can_status_t, CAN_OK, CAN_ERR_OUT_OF_RANGE, 12345);
 }
 
 static void test_every_isotp_status_has_its_own_string(void)
 {
-    CHECK_STRINGS(isotp_strerror, ISOTP_OK, ISOTP_ERR_NO_MESSAGE, 12345);
+    CHECK_STRINGS(isotp_strerror, isotp_status_t, ISOTP_OK, ISOTP_ERR_NO_MESSAGE, 12345);
 }
 
 static void test_every_uds_status_has_its_own_string(void)
 {
-    CHECK_STRINGS(uds_strerror, UDS_OK, UDS_ERR_TRANSPORT, 12345);
+    CHECK_STRINGS(uds_strerror, uds_status_t, UDS_OK, UDS_ERR_TRANSPORT, 12345);
 }
 
 int main(void)
