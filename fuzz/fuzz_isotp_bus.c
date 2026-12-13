@@ -95,9 +95,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     CHECK(isotp_send(&bus.node[from], msg, len, 0) == ISOTP_OK);
 
-    /* worst case: 100 CFs x 127 ms of STmin is not used here (STmin <= 16 ms), 300 ms timers */
-    const uint32_t used = sim_run_until_quiet(&bus, 60000U);
-    CHECK(used < 60000U);
+    /* Bound: a fault can turn the advertised STmin into anything up to 127 ms (a flipped FC byte), so the
+     * worst case is every CF of the longest message (5000 bytes / 7 per CF = 715 CFs) at 127 ms, about 91 s,
+     * plus 300 ms timers. 150 s leaves margin; a livelock would still never go quiet. */
+#define QUIET_BOUND_MS 150000U
+    const uint32_t used = sim_run_until_quiet(&bus, QUIET_BOUND_MS);
+    CHECK(used < QUIET_BOUND_MS);
     CHECK(sim_quiet(&bus));
     CHECK(!isotp_tx_busy(&bus.node[from]));
 
