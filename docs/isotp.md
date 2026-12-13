@@ -1,6 +1,6 @@
 # ISO-TP and the simulated UDS server
 
-`libcan/src/isotp.c` implements ISO-TP (ISO 15765-2 style) on top of classic CAN, and `libcan/src/uds.c` is a
+`libcan/src/isotp.c` implements ISO-TP (ISO 15765-2 style) on top of classic CAN and CAN FD, and `libcan/src/uds.c` is a
 small simulated UDS server answering one service. Everything here is simulated: no real bus, no real ECU.
 It was written from public descriptions of the protocols, not from the paid standard documents.
 
@@ -15,6 +15,25 @@ down. The first data byte of every frame is the PCI byte; its high nibble is the
 | SF single frame | `0L` (L = 1..7) | whole message in one frame | L |
 | FF first frame | `1H LL` (12-bit length) | starts a longer message | 6 |
 | CF consecutive frame | `2N` (N = 0..15, wraps) | next slice | up to 7 |
+
+The table is for classic CAN (8-byte frames). With CAN FD a frame can hold up to 64 bytes, and the same header
+layouts are used with bigger numbers. Set `cfg.tx_dl` to the frame size you want to send (8, 12, 16, 20, 24, 32,
+48 or 64; the default is 8). For a frame size `D`:
+
+| type | header | data bytes in the frame |
+|---|---|---|
+| SF, up to 7 bytes | `0L` | L |
+| SF, 8 to D-2 bytes (D above 8 only) | `00 LL` (escape: length in the second byte) | LL |
+| FF | `1H LL` | D-2 |
+| CF | `2N` | up to D-1 |
+
+CAN FD frames can only have the lengths 8, 12, 16, 20, 24, 32, 48 and 64 above 8 bytes, so a frame that is
+shorter than that is rounded up with the padding byte (`cfg.pad_byte`, 0xCC by default). With `pad_enabled`
+set, no frame is shorter than 8 bytes; without it a short frame of up to 8 bytes keeps its natural length.
+A receiver does not need to be configured with the sender's frame size: it reads it from the length of the first
+frame, and checks that every consecutive frame except the last has that same length. A link with
+`tx_dl = 8` accepts CAN FD frames from its peer, and the other way round. All frames a link transmits (flow
+control included) carry the CAN FD flag when `tx_dl` is above 8.
 | FC flow control | `3S BS ST` | from the receiver | none |
 
 `S` is the flow status: 0 clear to send, 1 wait, 2 overflow. `BS` is the block size: how many consecutive
@@ -99,7 +118,9 @@ frames the two libraries produce for the same message must be byte-identical (pa
 
 ## Not implemented, not validated
 
-- CAN FD (frames longer than 8 bytes), the 32-bit length escape for messages over 4095 bytes.
+- The 32-bit length escape for messages over 4095 bytes. For CAN FD, the bit-rate-switch (BRS) flag is not
+  modelled: the simulation has no bit timing. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
+  parser and the log reader are classic CAN only.
 - Extended and mixed addressing (only one CAN id per direction; 11-bit or 29-bit ids both work).
 - The N_As / N_Ar timers (confirmation that a frame was really put on the bus): the simulation has no bus
   that can fail to transmit.
