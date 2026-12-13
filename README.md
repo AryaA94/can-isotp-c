@@ -457,9 +457,10 @@ Screenshots of the running app (all data is synthetic):
 - **CI.** `.github/workflows/ci.yml` defines build/test (gcc, clang), sanitizer, static-analysis,
   fuzz-smoke, Cortex-M4 (build + QEMU self-test), opendbc (downloads the pinned files) and coverage jobs using the same commands as above; check the repository's Actions tab for current status.
 - **ISO-TP scope.** Classic CAN and CAN FD frame sizes (8, 12, 16, 20, 24, 32, 48, 64 bytes), normal addressing
-  (one CAN id per direction), messages of 1 to 4,095 bytes. Not implemented: the CAN FD bit-rate-switch flag (the
-  simulation has no bit timing), extended and mixed addressing, the 32-bit length escape, the N_As/N_Ar
-  timers. A receiver learns the sender's frame size from the first frame, so it needs no matching setting; a
+  (one CAN id per direction), messages of 1 byte up to the size of the receive buffer (above 4,095 bytes the first
+  frame uses the 32-bit length escape; tested up to 20,000 bytes). Not implemented: the CAN FD bit-rate-switch flag (the
+  simulation has no bit timing), extended and mixed addressing, the N_As/N_Ar timers. The simulated UDS server
+  still caps a reply at 4,095 bytes. A receiver learns the sender's frame size from the first frame, so it needs no matching setting; a
   single frame with an escape length below 8 is accepted, as `python-can-isotp` does. The CAN FD padding rules
   follow `python-can-isotp`, which I could compare against, not the paid standard. STmin of 100 to 900 microseconds is rounded up to 1 ms. It was written from public descriptions of
   the protocol, not from the paid standard.

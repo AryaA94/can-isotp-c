@@ -7,7 +7,7 @@ It was written from public descriptions of the protocols, not from the paid stan
 ## What ISO-TP adds to CAN
 
 A classic CAN frame carries at most 8 data bytes. ISO-TP lets two nodes exchange a message of 1 to 4095
-bytes by cutting it into frames and reassembling it, with flow control so a slow receiver can slow the sender
+bytes (or up to 2^32 - 1 with the length escape below) by cutting it into frames and reassembling it, with flow control so a slow receiver can slow the sender
 down. The first data byte of every frame is the PCI byte; its high nibble is the frame type.
 
 | type | first byte | meaning | data bytes in the frame |
@@ -24,8 +24,18 @@ layouts are used with bigger numbers. Set `cfg.tx_dl` to the frame size you want
 |---|---|---|
 | SF, up to 7 bytes | `0L` | L |
 | SF, 8 to D-2 bytes (D above 8 only) | `00 LL` (escape: length in the second byte) | LL |
-| FF | `1H LL` | D-2 |
+| FF, up to 4095 bytes | `1H LL` | D-2 |
+| FF, more than 4095 bytes | `10 00` + 4-byte length (big-endian) | D-6 |
 | CF | `2N` | up to D-1 |
+
+The 12-bit length field of a first frame holds at most 4095. For a longer message the sender writes 0 there
+(`10 00`) and puts the real length in the next four bytes, most significant byte first; data starts at byte 6.
+This works at every frame size, classic CAN included (an 8-byte escape first frame carries 2 data bytes). The
+receive buffer passed to `isotp_init()` is the practical limit: a longer message is answered with flow control
+"overflow". A receiver rejects an escape first frame whose length would have fitted the 12-bit field, in the same
+way that it rejects a first frame whose message would have fitted a single frame. That is this project's choice;
+`python-can-isotp` accepts such a frame. Lengths are `uint32_t` in the API (`isotp_send`, `isotp_receive`,
+`isotp_init`).
 
 CAN FD frames can only have the lengths 8, 12, 16, 20, 24, 32, 48 and 64 above 8 bytes, so a frame that is
 shorter than that is rounded up with the padding byte (`cfg.pad_byte`, 0xCC by default). With `pad_enabled`
@@ -118,8 +128,7 @@ frames the two libraries produce for the same message must be byte-identical (pa
 
 ## Not implemented, not validated
 
-- The 32-bit length escape for messages over 4095 bytes. For CAN FD, the bit-rate-switch (BRS) flag is not
-  modelled: the simulation has no bit timing. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
+- For CAN FD, the bit-rate-switch (BRS) flag is not modelled: the simulation has no bit timing. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
   parser and the log reader are classic CAN only.
 - Extended and mixed addressing (only one CAN id per direction; 11-bit or 29-bit ids both work).
 - The N_As / N_Ar timers (confirmation that a frame was really put on the bus): the simulation has no bus
