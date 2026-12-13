@@ -1,0 +1,5 @@
+# Python is used ONLY for cross-checking libcan/candecode against reference tools.
+# The C code has no Python dependency.
+cantools==45.3.1
+python-can==4.6.1
+can-isotp==2.0.7
