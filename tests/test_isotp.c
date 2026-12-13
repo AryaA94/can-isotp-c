@@ -1118,7 +1118,7 @@ static void test_fd_received_consecutive_frame_size_rules(void)
 
 static void test_fd_flow_control_sent_by_a_receiver_of_fd_frames(void)
 {
-    uint8_t d[64] = {0x10, 100};
+    const uint8_t d[64] = {0x10, 100};
     link_init();
     can_frame_t f = mkfd(32, d);
     OK(isotp_on_frame(&L, &f, 0));

@@ -56,7 +56,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     f.id       = in.id;
     f.extended = (in.extended & 1U) != 0U;
     f.dlc      = in.dlc; /* may be > 8 */
-    memcpy(f.data, in.data, sizeof f.data);
+    memcpy(f.data, in.data, sizeof in.data); /* the rest of the 64-byte buffer stays zero */
     const can_frame_t original = f;
 
     const can_status_t vs = can_signal_validate(&sig);

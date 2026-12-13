@@ -91,7 +91,7 @@ static void make_frame(const isotp_link_t *l, can_frame_t *f, const uint8_t *hdr
                        const uint8_t *payload, uint8_t n)
 {
     const uint8_t total = (uint8_t)(hdr_len + n);
-    uint8_t       dlc   = total;
+    uint8_t       dlc;
     if (l->cfg.tx_dl <= CAN_MAX_DLC) {
         dlc = l->cfg.pad_enabled ? (uint8_t)CAN_MAX_DLC : total;
     } else {
