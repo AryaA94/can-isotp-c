@@ -163,19 +163,19 @@ Everything below is printed by `scripts/results.sh` (run it to reproduce) on the
 under *Environment*, except the Cortex-M figures, which come from `scripts/cortexm_report.sh`.
 Test data is synthetic.
 
-**Unit tests (Unity):** 118 test functions in 9 suites, all passing; 23 CTest entries in total,
+**Unit tests (Unity):** 127 test functions in 9 suites, all passing; 23 CTest entries in total,
 all passing.
 
 | suite | functions | covers |
 |---|---|---|
 | `test_intel` | 14 | Intel decode/encode, signed, factor/offset, byte-crossing, 1-bit and 64-bit signals, all 2,080 valid layouts round-trip |
 | `test_motorola` | 11 | Motorola decode/encode, wrap rule, layout validity (2,080 valid / 2,016 invalid of 4,096), all layouts round-trip |
-| `test_errors` | 15 | every error code, NaN/inf/huge values, "frame unchanged on error", exhaustive definition sweep |
+| `test_errors` | 16 | every error code, NaN/inf/huge values, "frame unchanged on error", exhaustive definition sweep |
 | `test_layout` | 4 | `can_signal_bit_positions()` |
 | `test_dbc` | 10 | DBC subset parser, syntax and semantic errors with line numbers, Vector's independent-signals pseudo-message, float/double signals rejected |
 | `test_log` | 6 | log line parser, malformed lines, field length limits |
-| `test_status` | 3 | status strings, frame size |
-| `test_isotp` | 34 | ISO-TP on a loopback bus and on a bare link: every length 1..300 and sampled lengths up to 4095, block sizes, STmin, sequence-number wrap, timeouts, lost frames, wait/overflow flow control, malformed frames, 400 random transfers |
+| `test_status` | 6 | status strings (every code of all three modules is distinct and non-empty), frame size |
+| `test_isotp` | 39 | ISO-TP on a loopback bus and on a bare link: every length 1..300 and sampled lengths up to 4095, block sizes, STmin, sequence-number wrap, timeouts, lost frames, wait/overflow flow control, malformed frames, 400 random transfers |
 | `test_uds` | 21 | UDS 0x22 reply bytes written out by hand, each negative response code, 5,000 random requests, end-to-end over ISO-TP including a 4,095-byte reply |
 
 **libcan vs cantools on generated vectors** (`scripts/gen_vectors.py --seed 1`, 63,192 vectors):
@@ -298,6 +298,34 @@ target, printed by the self-test; `ctest -V` shows them). Only 3,360 of the 4,19
 because the linker drops functions the test never calls. About 2.4 KB of the image is software double-precision
 arithmetic from `libgcc` (every `libgcc` member linked is a `*df*` double routine): the Cortex-M4 FPU is single precision, so `double` signal maths is done in software.
 
+**Coverage of the core library** (`scripts/coverage.sh`; gcc 13.3.0 `--coverage` at `-O0`, gcovr 8.9). The whole CTest suite
+runs (unit tests, the Python cross-checks that drive the C tools, the ISO-TP and golden comparisons) and only
+`libcan/src/` is measured, not the tests, tools or vendored Unity:
+
+```
+== line coverage, libcan/src (tests + tools + cross-checks all run; only libcan is measured)
+File                                         Lines     Exec  Cover   Missing
+libcan/src/can.c                               154      150    97%   123,147,170,216
+libcan/src/isotp.c                             265      265   100%
+libcan/src/uds.c                               105       98    93%   116-117,143-144,149,153-154
+TOTAL                                          524      513    97%
+== branch coverage
+File                                      Branches    Taken  Cover   Missing
+libcan/src/can.c                               130      125    96%   122,146,169,215
+libcan/src/isotp.c                             185      184    99%   311
+libcan/src/uds.c                                82       78    95%   115,142,148,152
+TOTAL                                          397      387    97%
+```
+
+Line coverage is 513 of 524 lines (97%) and branch coverage 387 of 397 (97%); `isotp.c` has every line covered.
+The 11 uncovered lines are defensive guards that, reading the code, cannot be reached through the public API:
+re-checks after validation already passed (`can.c` 123, 147, 170, 216), and failure paths in `uds.c`
+(116-117, 143-144, 149, 153-154) for calls that cannot fail at that point because the request buffer size and
+link state were checked just before. The 10 uncovered branches are on those same lines, plus the
+`rx_off + n > rx_cap` guard at `isotp.c` 311 (the first frame already guaranteed the message fits). I did not add tests that break those invariants just to
+touch the lines. Coverage shows which code the tests run, not that the assertions are good; the cross-checks, injected-fault
+checks and fuzzing above address that. CI fails if line or branch coverage drops below 95%.
+
 **Sanitizers:** the full CTest suite (23 entries) passes with `-DCAN_SANITIZE=ON`
 (ASan + UBSan, `-fno-sanitize-recover=undefined`) under both gcc 13.3.0 and clang 18.1.3.
 
@@ -393,10 +421,13 @@ Screenshots of the running app (all data is synthetic):
 - Large integer scale factors with raw values above 2^53 could differ in the last bits from
   Python's exact integer arithmetic; none occurred in the generated data (the counter above is 0).
 - **No performance claims.** Signals are read bit by bit; nothing was benchmarked.
+- **Coverage is of the library only and is not a quality claim.** It is measured with gcc at `-O0` (not the flags used
+  elsewhere), it counts compiler-generated branches, and the 97% figures exclude `tools/`, `tests/` and `third_party/`.
+  The unreachability of the remaining lines is my reading of the code, not something a tool proved.
 - **Not fuzzed as programs:** the `candecode`, `cansignal`, `isotp_trace` and `isotp_peer` front ends (only
   the parsers and the core library are fuzzed).
 - **CI.** `.github/workflows/ci.yml` defines build/test (gcc, clang), sanitizer, static-analysis,
-  fuzz-smoke, Cortex-M4 (build + QEMU self-test) and opendbc (downloads the pinned files) jobs using the same commands as above; check the repository's Actions tab for current status.
+  fuzz-smoke, Cortex-M4 (build + QEMU self-test), opendbc (downloads the pinned files) and coverage jobs using the same commands as above; check the repository's Actions tab for current status.
 - **ISO-TP scope.** Classic CAN only, normal addressing (one CAN id per direction), messages of 1 to 4,095
   bytes. Not implemented: CAN FD, extended and mixed addressing, the 32-bit length escape, the N_As/N_Ar
   timers. STmin of 100 to 900 microseconds is rounded up to 1 ms. It was written from public descriptions of
@@ -419,7 +450,7 @@ Screenshots of the running app (all data is synthetic):
 
 Results above were produced on Ubuntu 24.04.5 LTS (kernel 6.18.44), x86-64, with:
 gcc 13.3.0, clang 18.1.3, CMake 3.28.3, Ninja 1.11.1, cppcheck 2.13.0, clang-tidy 18.1.3,
-Python 3.13, arm-none-eabi-gcc 13.2.1 (Ubuntu package 15:13.2.rel1-2) with newlib 4.4.0.20231231, QEMU 8.2.2,
+Python 3.13, gcovr 8.9 (`requirements-coverage.txt`), arm-none-eabi-gcc 13.2.1 (Ubuntu package 15:13.2.rel1-2) with newlib 4.4.0.20231231, QEMU 8.2.2,
 cantools 45.3.1, python-can 4.6.1, can-isotp 2.0.7, streamlit 1.68.0 (pinned in `requirements.txt`
 and `demo/requirements.txt`), Unity v2.6.0 (vendored in `third_party/unity`, MIT).
 
