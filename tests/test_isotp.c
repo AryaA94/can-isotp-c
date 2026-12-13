@@ -692,6 +692,109 @@ static void test_random_transfers_all_arrive_intact(void)
     }
 }
 
+/* A single frame bigger than the receive buffer is refused with RX_OVERFLOW and the link stays usable. */
+static void test_single_frame_larger_than_receive_buffer_is_refused(void)
+{
+    static uint8_t tiny[3];
+    OK(isotp_init(&L, &cb, tiny, sizeof tiny));
+    const uint8_t big[6] = {0x05, 1, 2, 3, 4, 5}; /* SF, 5 data bytes, buffer holds 3 */
+    feed(6, big, ISOTP_ERR_RX_OVERFLOW);
+    TEST_ASSERT_FALSE(isotp_rx_ready(&L));
+    const uint8_t fits[4] = {0x03, 9, 8, 7};
+    feed(4, fits, ISOTP_OK);
+    TEST_ASSERT_TRUE(isotp_rx_ready(&L));
+}
+
+/* A first frame that arrives while the previous message is still unread is refused (RX_OVERRUN),
+ * exactly like a single frame is, and the unread message is kept. */
+static void test_first_frame_while_message_unread_is_an_overrun(void)
+{
+    link_init();
+    const uint8_t sf[2] = {0x01, 0x42};
+    feed(2, sf, ISOTP_OK);
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6}; /* FF announcing 20 bytes */
+    feed(8, ff, ISOTP_ERR_RX_OVERRUN);
+    uint16_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT16(1, n);
+    TEST_ASSERT_EQUAL_HEX8(0x42, got[0]);
+}
+
+/* A flow-control frame without its BS and STmin bytes is reported but does not abort the send:
+ * the sender keeps waiting, and a proper flow-control frame still lets it continue. */
+static void test_short_flow_control_frame_is_reported_and_ignored(void)
+{
+    link_init();
+    fill(msg, 20, 7);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool        have = false;
+    can_frame_t ff   = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x10, ff.data[0] & 0xF0U);
+
+    const uint8_t short_fc[2] = {0x30, 0x00};
+    feed(2, short_fc, ISOTP_ERR_INVALID_FRAME);
+    TEST_ASSERT_TRUE(isotp_tx_busy(&L));
+
+    const uint8_t good_fc[3] = {0x30, 0x00, 0x00};
+    feed(3, good_fc, ISOTP_OK);
+    can_frame_t cf = poll_frame(1, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x21, cf.data[0]);
+}
+
+/* Every reserved STmin value (0x80..0xF0 and 0xFA..0xFF), including both edges of the 100..900 us
+ * range, makes the sender wait the maximum, 127 ms; the neighbours 0x7F and 0xF1/0xF9 do not. */
+static void test_reserved_stmin_edges_all_mean_127_ms(void)
+{
+    const uint8_t reserved[] = {0x80, 0xF0, 0xFA, 0xFF};
+    for (size_t i = 0; i < sizeof reserved; i++) {
+        link_init();
+        fill(msg, 30, 1);
+        OK(isotp_send(&L, msg, 30, 0));
+        bool have = false;
+        (void)poll_frame(0, &have);
+        const uint8_t fc[3] = {0x30, 0, reserved[i]};
+        feed(3, fc, ISOTP_OK);
+        (void)poll_frame(0, &have);
+        TEST_ASSERT_TRUE(have);
+        (void)poll_frame(126, &have);
+        TEST_ASSERT_FALSE(have);
+        (void)poll_frame(127, &have);
+        TEST_ASSERT_TRUE(have);
+    }
+}
+
+/* Each argument and each configuration field is checked on its own: a single bad value is enough. */
+static void test_every_null_argument_and_config_field_is_checked_alone(void)
+{
+    isotp_config_t c;
+    isotp_link_t   l;
+    uint8_t        buf[16];
+    uint16_t       n = 0;
+
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_init(&l, NULL, buf, sizeof buf));
+
+    c.rx_id = 0x800; /* too big for 11 bits, tx_id fine */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    c.n_bs_ms = 0x80000000U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    c.n_cr_ms = 0;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &c, buf, sizeof buf));
+    OK(isotp_config_default(&c, 0x100, 0x200));
+    c.n_bs_ms = 0x7FFFFFFFU; /* the largest accepted values */
+    c.n_cr_ms = 0x7FFFFFFFU;
+    OK(isotp_init(&l, &c, buf, sizeof buf));
+
+    TEST_ASSERT_FALSE(isotp_tx_busy(NULL));
+    TEST_ASSERT_FALSE(isotp_rx_ready(NULL));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive(NULL, buf, sizeof buf, &n));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive(&l, buf, sizeof buf, NULL));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -723,6 +826,11 @@ int main(void)
     RUN_TEST(test_cf_with_dlc_too_short_aborts);
     RUN_TEST(test_single_frame_interrupts_multi_frame_reception);
     RUN_TEST(test_message_overrun_is_reported_and_old_message_kept);
+    RUN_TEST(test_single_frame_larger_than_receive_buffer_is_refused);
+    RUN_TEST(test_first_frame_while_message_unread_is_an_overrun);
+    RUN_TEST(test_short_flow_control_frame_is_reported_and_ignored);
+    RUN_TEST(test_reserved_stmin_edges_all_mean_127_ms);
+    RUN_TEST(test_every_null_argument_and_config_field_is_checked_alone);
     RUN_TEST(test_single_frame_after_multi_frame_leaves_consistent_counters);
     RUN_TEST(test_receive_buffer_too_small_keeps_message);
     RUN_TEST(test_send_argument_checks);
