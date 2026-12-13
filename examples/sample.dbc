@@ -1,0 +1,25 @@
+VERSION "synthetic sample for libcan, not from a real vehicle"
+
+NS_ :
+
+BS_:
+
+BU_: ECU GATEWAY
+
+BO_ 256 EngineData: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383.75] "rpm" GATEWAY
+ SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|215] "degC" GATEWAY
+ SG_ ThrottlePos : 24|8@1+ (0.4,0) [0|100] "%" GATEWAY
+ SG_ SteeringAngle : 36|12@1- (0.1,0) [-204.8|204.7] "deg" GATEWAY
+
+BO_ 512 BrakeStatus: 4 ECU
+ SG_ BrakePressure : 7|12@0+ (0.1,0) [0|409.5] "bar" GATEWAY
+ SG_ AbsActive : 8|1@1+ (1,0) [0|1] "" GATEWAY
+ SG_ WheelSpeedFL : 23|16@0- (0.01,0) [-327.68|327.67] "km/h" GATEWAY
+
+BO_ 2566910208 CruiseControl: 8 ECU
+ SG_ SetSpeed : 15|8@0+ (1,0) [0|255] "km/h" GATEWAY
+ SG_ TargetGap : 23|10@0+ (0.05,0) [0|51.15] "s" GATEWAY
+ SG_ Torque : 32|16@1- (0.5,-100) [0|0] "Nm" GATEWAY
+
+CM_ "Values in this file are synthetic and exist only to exercise the decoder.";
