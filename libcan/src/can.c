@@ -16,12 +16,40 @@ const char *can_strerror(can_status_t status)
     }
 }
 
+static const uint8_t fd_lengths[] = {12U, 16U, 20U, 24U, 32U, 48U, CAN_FD_MAX_DLC};
+
+bool can_fd_length_valid(uint8_t len)
+{
+    if (len <= CAN_MAX_DLC) {
+        return true;
+    }
+    for (size_t i = 0U; i < sizeof fd_lengths; i++) {
+        if (len == fd_lengths[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t can_fd_length_round_up(uint8_t len)
+{
+    if (len <= CAN_MAX_DLC) {
+        return len;
+    }
+    for (size_t i = 0U; i < sizeof fd_lengths; i++) {
+        if (len <= fd_lengths[i]) {
+            return fd_lengths[i];
+        }
+    }
+    return 0U;
+}
+
 can_status_t can_frame_validate(const can_frame_t *frame)
 {
     if (frame == NULL) {
         return CAN_ERR_NULL_ARG;
     }
-    if (frame->dlc > CAN_MAX_DLC) {
+    if (frame->fd ? !can_fd_length_valid(frame->dlc) : (frame->dlc > CAN_MAX_DLC)) {
         return CAN_ERR_INVALID_FRAME;
     }
     const uint32_t max_id = frame->extended ? CAN_MAX_EXT_ID : CAN_MAX_STD_ID;
@@ -136,6 +164,9 @@ static can_status_t prepare(const can_frame_t *frame, const can_signal_t *sig,
     can_status_t st = can_frame_validate(frame);
     if (st != CAN_OK) {
         return st;
+    }
+    if (frame->fd) {
+        return CAN_ERR_INVALID_FRAME; /* signals are defined for classic 8-byte frames only */
     }
     st = can_signal_validate(sig);
     if (st != CAN_OK) {

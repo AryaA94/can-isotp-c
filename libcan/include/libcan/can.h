@@ -1,6 +1,7 @@
 /**
  * @file can.h
- * @brief Embedded-style CAN signal decode/encode (classic CAN, 8-byte payload).
+ * @brief Embedded-style CAN signal decode/encode (classic CAN, 8-byte payload) and the
+ * frame type shared with ISO-TP, which also carries CAN FD frames of up to 64 bytes.
  *
  * Conventions (follows common embedded C practices; MISRA C compliance is NOT
  * claimed):
@@ -20,6 +21,8 @@ extern "C" {
 
 /** Maximum payload of a classic CAN frame, in bytes. */
 #define CAN_MAX_DLC 8U
+/** Maximum payload of a CAN FD frame, in bytes. */
+#define CAN_FD_MAX_DLC 64U
 /** Largest 11-bit (standard) identifier. */
 #define CAN_MAX_STD_ID 0x7FFU
 /** Largest 29-bit (extended) identifier. */
@@ -28,18 +31,31 @@ extern "C" {
 typedef enum {
     CAN_OK = 0,
     CAN_ERR_NULL_ARG,       /**< a required pointer argument was NULL */
-    CAN_ERR_INVALID_FRAME,  /**< dlc > 8 or identifier too large for its format */
+    CAN_ERR_INVALID_FRAME,  /**< illegal dlc for the frame type or identifier too large for its format */
     CAN_ERR_INVALID_SIGNAL, /**< signal definition is malformed or does not fit in 8 bytes */
     CAN_ERR_DLC_TOO_SHORT,  /**< frame dlc is too small to hold the signal's bits */
     CAN_ERR_OUT_OF_RANGE    /**< value does not fit the signal's bit width or [min,max] */
 } can_status_t;
 
+/**
+ * A CAN frame. `dlc` is the number of valid data bytes (not the 4-bit DLC code).
+ * Classic frame (fd == false): dlc 0..8. CAN FD frame (fd == true): dlc 0..8, 12, 16, 20, 24,
+ * 32, 48 or 64. Bytes of `data` past `dlc` are ignored. The signal functions below handle
+ * classic frames only; they reject an FD frame with CAN_ERR_INVALID_FRAME.
+ */
 typedef struct {
     uint32_t id;       /**< 11-bit or 29-bit identifier */
     bool     extended; /**< true: 29-bit identifier */
-    uint8_t  dlc;      /**< number of valid data bytes, 0..8 */
-    uint8_t  data[CAN_MAX_DLC];
+    bool     fd;       /**< true: CAN FD frame */
+    uint8_t  dlc;      /**< number of valid data bytes, see above */
+    uint8_t  data[CAN_FD_MAX_DLC];
 } can_frame_t;
+
+/** True if `len` is a payload length a CAN FD frame can have: 0..8, 12, 16, 20, 24, 32, 48, 64. */
+bool can_fd_length_valid(uint8_t len);
+
+/** Smallest legal CAN FD payload length that is >= len (len itself if len <= 8); 0 if len > 64. */
+uint8_t can_fd_length_round_up(uint8_t len);
 
 /** Widest signal supported, in bits. */
 #define CAN_SIGNAL_MAX_BITS 64U

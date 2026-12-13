@@ -324,6 +324,47 @@ static void test_each_bad_field_alone_invalidates_the_signal(void)
     s = good; s.min = 1.0; s.max = 1.0; TEST_ASSERT_EQUAL_INT(CAN_OK, can_signal_validate(&s)); /* min == max is "no limit" */
 }
 
+/* ---- CAN FD frames ----------------------------------------------------- */
+/* A frame is valid if its dlc is legal for its type: classic 0..8, FD 0..8 or 12/16/20/24/32/48/64. */
+static void test_frame_validation_for_classic_and_fd(void)
+{
+    can_frame_t f = make_frame(0, 0);
+    for (unsigned dlc = 0; dlc <= 70U; dlc++) {
+        f.dlc = (uint8_t)dlc;
+        f.fd  = false;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(dlc <= 8U ? CAN_OK : CAN_ERR_INVALID_FRAME,
+                                      can_frame_validate(&f), "classic frame");
+        f.fd = true;
+        TEST_ASSERT_EQUAL_INT_MESSAGE(can_fd_length_valid((uint8_t)dlc) ? CAN_OK : CAN_ERR_INVALID_FRAME,
+                                      can_frame_validate(&f), "fd frame");
+    }
+    f.fd = true; f.dlc = 12; f.extended = false; f.id = 0x800;
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_frame_validate(&f)); /* 12-bit id, standard frame */
+    f.extended = true;
+    TEST_ASSERT_EQUAL_INT(CAN_OK, can_frame_validate(&f));
+}
+
+/* Signals are defined for classic frames: an FD frame is refused and nothing is modified. */
+static void test_signal_functions_refuse_fd_frames(void)
+{
+    can_frame_t  f      = make_frame(8, 0x11);
+    f.fd                = true;
+    can_frame_t  before = f;
+    can_signal_t s      = make_sig(0, 8, I, false, 1.0, 0.0);
+    double       v      = 7.0;
+    uint64_t     b      = 7U;
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_signal_decode(&f, &s, &v));
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_signal_get_raw(&f, &s, &b));
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_signal_set_raw(&f, &s, 1U));
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_signal_encode(&f, &s, 1.0));
+    TEST_ASSERT_EQUAL_DOUBLE(7.0, v);
+    TEST_ASSERT_EQUAL_UINT64(7U, b);
+    TEST_ASSERT_EQUAL_MEMORY(&before, &f, sizeof f);
+    f.fd = false; /* the same frame as a classic frame works */
+    TEST_ASSERT_EQUAL_INT(CAN_OK, can_signal_decode(&f, &s, &v));
+    TEST_ASSERT_EQUAL_DOUBLE(17.0, v);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -332,6 +373,8 @@ int main(void)
     RUN_TEST(test_invalid_definitions);
     RUN_TEST(test_invalid_definition_blocks_every_operation);
     RUN_TEST(test_each_bad_field_alone_invalidates_the_signal);
+    RUN_TEST(test_frame_validation_for_classic_and_fd);
+    RUN_TEST(test_signal_functions_refuse_fd_frames);
     RUN_TEST(test_dlc_too_short_intel_and_motorola);
     RUN_TEST(test_dlc_too_short_does_not_touch_frame);
     RUN_TEST(test_bytes_past_dlc_are_ignored);
