@@ -101,3 +101,19 @@ jobs:
       - run: cmake --build build
       - run: scripts/fetch_opendbc.sh
       - run: python scripts/opendbc_check.py --candecode build/tools/candecode/candecode
+
+  coverage:
+    name: coverage (gcov)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt -r requirements-coverage.txt
+      - run: scripts/coverage.sh build-cov
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-html
+          path: build-cov/coverage/
