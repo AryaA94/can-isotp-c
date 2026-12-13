@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: build + test (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }}
+        # ninja-build is preinstalled on ubuntu-24.04 runners
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: ASan + UBSan (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCAN_SANITIZE=ON
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
+
+  static-analysis:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cppcheck clang-tidy
+      - run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCAN_BUILD_TESTS=OFF
+      - run: scripts/run_static_analysis.sh build
+
+  fuzz-smoke:
+    name: libFuzzer smoke run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang libclang-rt-dev
+      - run: >
+          cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang
+          -DCAN_BUILD_FUZZERS=ON -DCAN_BUILD_TESTS=OFF
+      - run: cmake --build build-fuzz
+      - name: Run each target for 200000 executions from the committed seeds
+        working-directory: fuzz
+        run: |
+          mkdir -p crashes
+          for t in signal dbc log isotp isotp_bus; do
+            mkdir -p "/tmp/corpus-$t"
+            ../build-fuzz/fuzz/fuzz_$t "/tmp/corpus-$t" "seeds/$t" \
+              -runs=200000 -seed=1 -max_len=4096 -artifact_prefix=crashes/
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: fuzz/crashes/
