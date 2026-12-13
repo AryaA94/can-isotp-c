@@ -17,7 +17,7 @@ recorded from a real vehicle or bus, and the code has not been run on any hardwa
 ## Quickstart
 
 ```bash
-git clone <repo-url> can-decoder && cd can-decoder
+git clone https://github.com/AryaA94/can-isotp-c && cd can-isotp-c
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
