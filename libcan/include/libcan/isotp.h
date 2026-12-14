@@ -53,7 +53,8 @@ typedef enum {
     ISOTP_ERR_NO_MESSAGE,      /**< isotp_receive() with nothing to read */
     ISOTP_ERR_TIMEOUT_AS,      /**< sender: a data frame was not confirmed sent within N_As; send aborted */
     ISOTP_ERR_TIMEOUT_AR,      /**< receiver: a flow control frame was not confirmed within N_Ar; reception aborted */
-    ISOTP_ERR_NOT_PENDING      /**< isotp_tx_confirm() with no frame waiting for confirmation */
+    ISOTP_ERR_NOT_PENDING,     /**< isotp_tx_confirm() with no frame waiting for confirmation */
+    ISOTP_ERR_UNEXP_PDU        /**< a SF or FF replaced a reception in progress; the old message is lost, the new one is accepted */
 } isotp_status_t;
 
 /**

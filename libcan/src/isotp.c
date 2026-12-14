@@ -62,6 +62,7 @@ const char *isotp_strerror(isotp_status_t status)
     case ISOTP_ERR_TIMEOUT_AS:     return "timeout waiting for transmit confirmation (N_As)";
     case ISOTP_ERR_TIMEOUT_AR:     return "timeout waiting for flow control transmit confirmation (N_Ar)";
     case ISOTP_ERR_NOT_PENDING:    return "no frame waiting for confirmation";
+    case ISOTP_ERR_UNEXP_PDU:      return "new message replaced a reception in progress";
     default:                       return "unknown status";
     }
 }
@@ -448,6 +449,7 @@ static isotp_status_t rx_single_frame(isotp_link_t *l, const uint8_t *d, uint8_t
     if (l->rx_state == ISOTP_RX_COMPLETE) {
         return ISOTP_ERR_RX_OVERRUN; /* consumer has not read the last message */
     }
+    const bool replaced = (l->rx_state == ISOTP_RX_RECEIVING);
     rx_abort(l); /* a SF in the middle of a multi-frame reception replaces it */
     if (len > l->rx_cap) {
         return ISOTP_ERR_RX_OVERFLOW;
@@ -456,7 +458,7 @@ static isotp_status_t rx_single_frame(isotp_link_t *l, const uint8_t *d, uint8_t
     l->rx_len   = len;
     l->rx_off   = len; /* keep rx_off <= rx_len: it may still hold a longer, earlier message's count */
     l->rx_state = ISOTP_RX_COMPLETE;
-    return ISOTP_OK;
+    return replaced ? ISOTP_ERR_UNEXP_PDU : ISOTP_OK; /* the new message is stored either way */
 }
 
 static isotp_status_t rx_first_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl,
@@ -481,6 +483,7 @@ static isotp_status_t rx_first_frame(isotp_link_t *l, const uint8_t *d, uint8_t 
     if (l->rx_state == ISOTP_RX_COMPLETE) {
         return ISOTP_ERR_RX_OVERRUN;
     }
+    const bool replaced = (l->rx_state == ISOTP_RX_RECEIVING);
     rx_abort(l); /* an FF in the middle of a reception restarts it */
     if (len > l->rx_cap) {
         l->fc_pending = true;
@@ -498,7 +501,7 @@ static isotp_status_t rx_first_frame(isotp_link_t *l, const uint8_t *d, uint8_t 
     l->rx_deadline = now_ms + l->cfg.n_cr_ms;
     l->fc_pending  = true;
     l->fc_status   = (uint8_t)FS_CTS;
-    return ISOTP_OK;
+    return replaced ? ISOTP_ERR_UNEXP_PDU : ISOTP_OK; /* the new message is started either way */
 }
 
 static isotp_status_t rx_consecutive_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl,

@@ -83,7 +83,7 @@ static void test_every_can_status_has_its_own_string(void)
 
 static void test_every_isotp_status_has_its_own_string(void)
 {
-    CHECK_STRINGS(isotp_strerror, isotp_status_t, ISOTP_OK, ISOTP_ERR_NOT_PENDING, 12345);
+    CHECK_STRINGS(isotp_strerror, isotp_status_t, ISOTP_OK, ISOTP_ERR_UNEXP_PDU, 12345);
 }
 
 static void test_every_uds_status_has_its_own_string(void)
