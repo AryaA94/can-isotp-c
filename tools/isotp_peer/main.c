@@ -4,14 +4,14 @@
  * independent ISO-TP implementation. Time is supplied by the caller (milliseconds).
  *
  *   INIT <tx_id hex> <rx_id hex> <block_size> <stmin> <pad 0|1> <rx_cap>
- *        [tx_dl [addressing tx_addr_hex rx_addr_hex ext_id]]                -> OK | ERR <name>
+ *        [tx_dl [addressing tx_addr_hex rx_addr_hex ext_id [brs 0|1]]]      -> OK | ERR <name>
  *        (tx_dl: frame size, 8 = classic CAN (default), 12..64 = CAN FD;
  *         addressing: 0 normal (default), 1 extended, 2 mixed; ext_id 1 = 29-bit ids)
  *   SEND <hex payload>                                                      -> OK | ERR <name>
- *   FRAME <now_ms> <id hex> <hex data, or - for none> [fd 0|1]              -> OK | ERR <name>
+ *   FRAME <now_ms> <id hex> <hex data, or - for none> [fd 0|1 [brs 0|1]]   -> OK | ERR <name>
  *        (fd defaults to 1 when the data is longer than 8 bytes, else 0; the frame's id is
  *         29-bit when the link was set up with ext_id 1)
- *   POLL <now_ms>            -> FRAME <id hex> <hex data> <fd 0|1> | NONE | ERR <name>
+ *   POLL <now_ms>    -> FRAME <id hex> <hex data> <fd 0|1> <brs 0|1> | NONE | ERR <name>
  *   RECV                                                                    -> MSG <hex> | NONE
  *   STATE                                          -> TX <0|1> RX <0|1>
  * Anything malformed -> ERR usage.
@@ -83,21 +83,22 @@ int main(void)
 {
     static char line[LINE_MAX_LEN + 2U];
     while (fgets(line, sizeof line, stdin) != NULL) {
-        char *tok[13] = {0};
+        char *tok[14] = {0};
         int   nt     = 0;
         for (char *p = strtok(line, " \r\n"); p != NULL && nt < (int)(sizeof tok / sizeof tok[0]); p = strtok(NULL, " \r\n")) {
             tok[nt++] = p;
         }
         const char *cmd = nt > 0 ? tok[0] : "";
-        if (strcmp(cmd, "INIT") == 0 && (nt == 7 || nt == 8 || nt == 12)) {
+        if (strcmp(cmd, "INIT") == 0 && (nt == 7 || nt == 8 || nt == 12 || nt == 13)) {
             unsigned long txid, rxid, bs, stmin, pad, cap, dl = ISOTP_DL_CLASSIC;
-            unsigned long mode = 0UL, txa = 0UL, rxa = 0UL, ext = 0UL;
+            unsigned long mode = 0UL, txa = 0UL, rxa = 0UL, ext = 0UL, brs = 0UL;
             if (parse_num(tok[1], 16, 0x1FFFFFFFUL, &txid) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &rxid) ||
                 parse_num(tok[3], 10, 255, &bs) || parse_num(tok[4], 10, 255, &stmin) ||
                 parse_num(tok[5], 10, 1, &pad) || parse_num(tok[6], 10, PEER_MAX_MESSAGE, &cap) ||
                 (nt >= 8 && parse_num(tok[7], 10, CAN_FD_MAX_DLC, &dl)) ||
-                (nt == 12 && (parse_num(tok[8], 10, 2, &mode) || parse_num(tok[9], 16, 255, &txa) ||
-                              parse_num(tok[10], 16, 255, &rxa) || parse_num(tok[11], 10, 1, &ext)))) {
+                (nt >= 12 && (parse_num(tok[8], 10, 2, &mode) || parse_num(tok[9], 16, 255, &txa) ||
+                              parse_num(tok[10], 16, 255, &rxa) || parse_num(tok[11], 10, 1, &ext))) ||
+                (nt == 13 && parse_num(tok[12], 10, 1, &brs))) {
                 puts("ERR usage");
             } else {
                 isotp_config_t cfg;
@@ -111,6 +112,7 @@ int main(void)
                     cfg.tx_addr     = (uint8_t)txa;
                     cfg.rx_addr     = (uint8_t)rxa;
                     cfg.extended    = ext != 0UL;
+                    cfg.brs         = brs != 0UL;
                     st = isotp_init(&link_state, &cfg, rx_storage, (uint32_t)cap);
                 }
                 ready = st == ISOTP_OK;
@@ -125,19 +127,20 @@ int main(void)
             } else {
                 reply_status(isotp_send(&link_state, tx_storage, (uint32_t)n, 0));
             }
-        } else if (strcmp(cmd, "FRAME") == 0 && (nt == 4 || nt == 5)) {
-            unsigned long now, id, fd = 2UL;
+        } else if (strcmp(cmd, "FRAME") == 0 && (nt >= 4 && nt <= 6)) {
+            unsigned long now, id, fd = 2UL, fbrs = 0UL;
             can_frame_t   f;
             memset(&f, 0, sizeof f);
             const int n = parse_hex(tok[3], f.data, sizeof f.data);
             if (parse_num(tok[1], 10, 0xFFFFFFFFUL, &now) || parse_num(tok[2], 16, 0x1FFFFFFFUL, &id) || n < 0 ||
-                (nt == 5 && parse_num(tok[4], 10, 1, &fd))) {
+                (nt >= 5 && parse_num(tok[4], 10, 1, &fd)) || (nt == 6 && parse_num(tok[5], 10, 1, &fbrs))) {
                 puts("ERR usage");
             } else {
                 f.id       = (uint32_t)id;
                 f.extended = link_state.cfg.extended;
                 f.dlc = (uint8_t)n;
                 f.fd  = fd == 2UL ? n > (int)CAN_MAX_DLC : fd == 1UL;
+                f.brs = fbrs != 0UL;
                 reply_status(isotp_on_frame(&link_state, &f, (uint32_t)now));
             }
         } else if (strcmp(cmd, "POLL") == 0 && nt == 2) {
@@ -154,7 +157,7 @@ int main(void)
                 } else if (have) {
                     printf("FRAME %X ", (unsigned)f.id);
                     print_hex(f.data, f.dlc);
-                    printf(" %d\n", f.fd ? 1 : 0);
+                    printf(" %d %d\n", f.fd ? 1 : 0, f.brs ? 1 : 0);
                 } else {
                     puts("NONE");
                 }

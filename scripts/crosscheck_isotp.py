@@ -108,13 +108,13 @@ class PyNode:
         return self.inbox.pop(0) if self.inbox else None
 
 
-def py_params(bs, stmin, pad, dl=8):
+def py_params(bs, stmin, pad, dl=8, brs=False):
     """Parameters for python-can-isotp. libcan's `pad` means: classic frames are padded to 8 bytes;
     CAN FD frames are rounded up to a legal length and never shorter than 8 bytes."""
     params = {"blocksize": bs, "stmin": stmin, "tx_padding": 0xCC if pad else None,
               "rx_flowcontrol_timeout": 1000, "rx_consecutive_frame_timeout": 1000,
               "wftmax": 10, "tx_data_length": dl, "can_fd": dl > 8, "blocking_send": False,
-              "max_frame_size": RX_CAP}
+              "max_frame_size": RX_CAP, "bitrate_switch": brs}
     if dl > 8 and pad:
         params["tx_data_min_length"] = 8
     return params
@@ -125,27 +125,32 @@ def spacing_ms(stmin):
     return stmin if stmin <= 0x7F else 1
 
 
-def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], max_ticks=40000):
-    """Returns (frames_from_sender, error_text or None). frames_from_sender = list of (t, kind, bytes)."""
+def flags(is_fd, brs):
+    """Frame format as one number: 0 classic, 1 CAN FD, 3 CAN FD with the bit-rate switch."""
+    return int(bool(is_fd)) + 2 * int(bool(brs))
+
+
+def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], brs=False, max_ticks=40000):
+    """Returns (timeline, error_text or None). timeline = list of (t, who, bytes, flags)."""
     CLOCK.now_ms = 0
     hexdata = data.hex().upper()
     if direction == "c_to_py":
         # libcan sends; the Python side receives and advertises (bs, stmin)
-        assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} 0 0 {int(pad)} {RX_CAP} {dl} {mode.c_args}") == "OK"
-        py = PyNode(py_params(bs, stmin, pad, dl), mode.py_addr)
+        assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} 0 0 {int(pad)} {RX_CAP} {dl} {mode.c_args} {int(brs)}") == "OK"
+        py = PyNode(py_params(bs, stmin, pad, dl, brs), mode.py_addr)
         assert peer.cmd(f"SEND {hexdata}") == "OK"
     else:
         # Python sends; libcan receives and advertises (bs, stmin)
         assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} {bs} {stmin} {int(pad)} {RX_CAP} {dl} "
-                        f"{mode.c_args}") == "OK"
-        py = PyNode(py_params(0, 0, pad, dl), mode.py_addr)
+                        f"{mode.c_args} {int(brs)}") == "OK"
+        py = PyNode(py_params(0, 0, pad, dl, brs), mode.py_addr)
         py.layer.send(bytearray(data))
     to_c, to_py, timeline, received = [], [], [], None
     quiet = 0
     for t in range(max_ticks):
         CLOCK.now_ms = t
-        for fid, h, is_fd in to_c:
-            r = peer.cmd(f"FRAME {t} {fid:X} {h or '-'} {int(is_fd)}")
+        for fid, h, is_fd, f_brs in to_c:
+            r = peer.cmd(f"FRAME {t} {fid:X} {h or '-'} {int(is_fd)} {int(f_brs)}")
             if r != "OK":
                 return timeline, f"libcan rejected a frame at t={t}: {r}"
         to_c = []
@@ -156,17 +161,18 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], max_ticks=40
         if r.startswith("ERR"):
             return timeline, f"libcan poll error at t={t}: {r}"
         if r.startswith("FRAME"):
-            _, fid, h, fd_flag = r.split()
+            _, fid, h, fd_flag, brs_flag = r.split()
             h = "" if h == "-" else h
             raw = bytes.fromhex(h)
             to_py.append(isotp.CanMessage(arbitration_id=int(fid, 16), data=bytearray(raw), dlc=len(raw),
-                                          is_fd=fd_flag == "1", extended_id=mode.ext))
-            timeline.append((t, "C", raw, fd_flag == "1"))
+                                          is_fd=fd_flag == "1", extended_id=mode.ext,
+                                          bitrate_switch=brs_flag == "1"))
+            timeline.append((t, "C", raw, flags(fd_flag == "1", brs_flag == "1")))
         py.layer.process()
         for m in py.out:
             raw = bytes(m.data)
-            to_c.append((m.arbitration_id, raw.hex().upper(), bool(m.is_fd)))
-            timeline.append((t, "P", raw, bool(m.is_fd)))
+            to_c.append((m.arbitration_id, raw.hex().upper(), bool(m.is_fd), bool(m.bitrate_switch)))
+            timeline.append((t, "P", raw, flags(m.is_fd, m.bitrate_switch)))
         py.out.clear()
         if py.errors:
             return timeline, f"python-can-isotp reported: {py.errors[0]!r}"
@@ -182,6 +188,10 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], max_ticks=40
             quiet += 1
             if quiet > 3:  # a few more ticks: nothing stray may follow the message
                 break
+    want = flags(dl > 8, brs and dl > 8)
+    for ft, who, _raw, fl in timeline:  # every frame, flow control included, in the link's format
+        if fl != want:
+            return timeline, f"{who} frame at t={ft} has format {fl}, expected {want}"
     if received is None:
         return timeline, "message never arrived"
     if received != data:
@@ -260,17 +270,24 @@ def main():
                 edges += [rng.randint(8, 4095), 4097]
             combos += [(n, bs, stmin, pad, dl, mode) for n, bs, stmin, pad in
                        itertools.product(sorted(set(edges)), [0, 3], [0, 0xF1], [False, True])]
+    combos = [c + (False,) for c in combos]
+    # CAN FD bit-rate switch on every frame of both sides: normal and extended addressing, short and long frames
+    for mode in (MODES[0], MODES[1]):
+        for dl in (12, 64):
+            brs_lengths = [1, 9, dl - 2, dl - 1, dl + 5, 200, 4096]
+            combos += [(n, bs, 0, pad, dl, mode, True) for n, bs, pad in
+                       itertools.product(sorted(set(brs_lengths)), [0, 3], [False, True])]
 
     peer = Peer(args.peer)
     bad, frames_compared, runs = [], 0, 0
     try:
-        for n, bs, stmin, pad, dl, mode in combos:
+        for n, bs, stmin, pad, dl, mode, brs in combos:
             data = bytes(rng.getrandbits(8) for _ in range(n))
-            tag = f"{mode.name} len={n} bs={bs} stmin={stmin:#x} pad={int(pad)} dl={dl}"
+            tag = f"{mode.name} len={n} bs={bs} stmin={stmin:#x} pad={int(pad)} dl={dl} brs={int(brs)}"
             res = {}
             for direction in ("c_to_py", "py_to_c"):
                 runs += 1
-                timeline, err = run(peer, direction, data, bs, stmin, pad, dl, mode)
+                timeline, err = run(peer, direction, data, bs, stmin, pad, dl, mode, brs)
                 if err is None:
                     timeline, err = strip_address(timeline, mode)
                 if err is None:
@@ -285,7 +302,7 @@ def main():
             frames_compared += len(a)
             if a != b:
                 i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
-                show = lambda x: None if i >= len(x) else f"{x[i][0].hex()} fd={int(x[i][1])}"
+                show = lambda x: None if i >= len(x) else f"{x[i][0].hex()} format={x[i][1]}"
                 bad.append(f"{tag}: sender frames differ at index {i}: libcan {show(a)} "
                            f"vs python-can-isotp {show(b)}")
     finally:
