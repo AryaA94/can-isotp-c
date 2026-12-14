@@ -12,6 +12,10 @@
 #define FS_WAIT 0x1U     /* wait */
 #define FS_OVERFLOW 0x2U /* receiver buffer too small */
 
+#define IN_FLIGHT_NONE 0U /* with cfg.tx_confirm: what the last frame handed out was, until confirmed */
+#define IN_FLIGHT_DATA 1U
+#define IN_FLIGHT_FC 2U
+
 /* Address bytes in front of the ISO-TP header: 0 (normal) or 1 (extended / mixed). */
 static uint8_t addr_len(const isotp_config_t *cfg)
 {
@@ -55,6 +59,9 @@ const char *isotp_strerror(isotp_status_t status)
     case ISOTP_ERR_WFT_EXCEEDED:   return "too many flow control wait frames";
     case ISOTP_ERR_INVALID_FS:     return "invalid flow status";
     case ISOTP_ERR_NO_MESSAGE:     return "no message";
+    case ISOTP_ERR_TIMEOUT_AS:     return "timeout waiting for transmit confirmation (N_As)";
+    case ISOTP_ERR_TIMEOUT_AR:     return "timeout waiting for flow control transmit confirmation (N_Ar)";
+    case ISOTP_ERR_NOT_PENDING:    return "no frame waiting for confirmation";
     default:                       return "unknown status";
     }
 }
@@ -132,6 +139,8 @@ isotp_status_t isotp_config_default(isotp_config_t *cfg, uint32_t tx_id, uint32_
     cfg->stmin       = 0U;
     cfg->n_bs_ms     = 1000U;
     cfg->n_cr_ms     = 1000U;
+    cfg->n_as_ms     = 1000U;
+    cfg->n_ar_ms     = 1000U;
     cfg->wft_max     = 10U;
     cfg->pad_enabled = true;
     cfg->pad_byte    = 0xCCU;
@@ -155,6 +164,8 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
     if (cfg->tx_id > max_id || cfg->rx_id > max_id || (cfg->tx_id == cfg->rx_id && !shared_id_ok) ||
         !stmin_valid(cfg->stmin) || cfg->n_bs_ms == 0U || cfg->n_bs_ms > 0x7FFFFFFFU ||
         cfg->n_cr_ms == 0U || cfg->n_cr_ms > 0x7FFFFFFFU || rx_cap == 0U ||
+        (cfg->tx_confirm && (cfg->n_as_ms == 0U || cfg->n_as_ms > 0x7FFFFFFFU || cfg->n_ar_ms == 0U ||
+                             cfg->n_ar_ms > 0x7FFFFFFFU)) ||
         !tx_dl_valid(cfg->tx_dl) || (cfg->brs && cfg->tx_dl <= CAN_MAX_DLC)) {
         return ISOTP_ERR_INVALID_CONFIG;
     }
@@ -169,7 +180,7 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
 
 bool isotp_tx_busy(const isotp_link_t *link)
 {
-    return link != NULL && link->tx_state != ISOTP_TX_IDLE;
+    return link != NULL && (link->tx_state != ISOTP_TX_IDLE || link->in_flight == IN_FLIGHT_DATA);
 }
 
 bool isotp_rx_ready(const isotp_link_t *link)
@@ -188,7 +199,7 @@ isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len,
     if (len == 0U) {
         return ISOTP_ERR_INVALID_LENGTH;
     }
-    if (link->tx_state != ISOTP_TX_IDLE) {
+    if (isotp_tx_busy(link)) {
         return ISOTP_ERR_BUSY;
     }
     link->tx_data  = data;
@@ -212,22 +223,23 @@ static void rx_abort(isotp_link_t *l)
     l->fc_pending = false; /* never send flow control for a reception that no longer exists */
 }
 
-isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame)
+/* The protocol part of isotp_poll(): timers, then at most one frame. */
+static isotp_status_t poll_protocol(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame)
 {
-    if (link == NULL || out == NULL || have_frame == NULL) {
-        return ISOTP_ERR_NULL_ARG;
-    }
-    *have_frame = false;
-
-    /* timers (one error per call; a second simultaneous timeout shows up on the next call) */
-    if (link->tx_state == ISOTP_TX_WAIT_FC && time_reached(now_ms, link->tx_deadline)) {
+    /* timers (one error per call; a second simultaneous timeout shows up on the next call). A timer
+     * whose frame is still waiting for its transmit confirmation has not really started yet. */
+    if (link->tx_state == ISOTP_TX_WAIT_FC && link->in_flight != IN_FLIGHT_DATA &&
+        time_reached(now_ms, link->tx_deadline)) {
         tx_abort(link);
         return ISOTP_ERR_TIMEOUT_BS;
     }
-    if (link->rx_state == ISOTP_RX_RECEIVING && !link->fc_pending &&
+    if (link->rx_state == ISOTP_RX_RECEIVING && !link->fc_pending && link->in_flight != IN_FLIGHT_FC &&
         time_reached(now_ms, link->rx_deadline)) {
         rx_abort(link);
         return ISOTP_ERR_TIMEOUT_CR;
+    }
+    if (link->in_flight != IN_FLIGHT_NONE) {
+        return ISOTP_OK; /* one frame at a time: wait for the confirmation of the last one */
     }
 
     /* a flow control frame we owe the peer goes first */
@@ -302,6 +314,55 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
     default:
         break;
     }
+    return ISOTP_OK;
+}
+
+isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame)
+{
+    if (link == NULL || out == NULL || have_frame == NULL) {
+        return ISOTP_ERR_NULL_ARG;
+    }
+    *have_frame = false;
+    if (link->in_flight != IN_FLIGHT_NONE && time_reached(now_ms, link->confirm_deadline)) {
+        const bool fc   = link->in_flight == IN_FLIGHT_FC;
+        link->in_flight = IN_FLIGHT_NONE;
+        if (fc) {
+            rx_abort(link); /* the peer never got our flow control */
+            return ISOTP_ERR_TIMEOUT_AR;
+        }
+        tx_abort(link);
+        return ISOTP_ERR_TIMEOUT_AS;
+    }
+    const isotp_status_t st = poll_protocol(link, now_ms, out, have_frame);
+    if (*have_frame && link->cfg.tx_confirm) {
+        const bool fc          = (out->data[addr_len(&link->cfg)] >> 4) == PCI_FC;
+        link->in_flight        = fc ? IN_FLIGHT_FC : IN_FLIGHT_DATA;
+        link->confirm_deadline = now_ms + (fc ? link->cfg.n_ar_ms : link->cfg.n_as_ms);
+    }
+    return st;
+}
+
+isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms)
+{
+    if (link == NULL) {
+        return ISOTP_ERR_NULL_ARG;
+    }
+    if (link->in_flight == IN_FLIGHT_NONE) {
+        return ISOTP_ERR_NOT_PENDING; /* nothing sent, already confirmed, or confirmed too late */
+    }
+    /* the frame is really on the bus now: the timers that follow it start here */
+    if (link->in_flight == IN_FLIGHT_FC) {
+        if (link->rx_state == ISOTP_RX_RECEIVING) {
+            link->rx_deadline = now_ms + link->cfg.n_cr_ms;
+        }
+    } else if (link->tx_state == ISOTP_TX_WAIT_FC) {
+        link->tx_deadline = now_ms + link->cfg.n_bs_ms;
+    } else if (link->tx_state == ISOTP_TX_SEND_CF) {
+        link->tx_next_cf = now_ms + link->tx_stmin_ms;
+    } else {
+        /* SF or last CF: the message is complete */
+    }
+    link->in_flight = IN_FLIGHT_NONE;
     return ISOTP_OK;
 }
 

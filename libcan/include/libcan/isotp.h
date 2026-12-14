@@ -7,9 +7,9 @@
  * 2^32 - 1 bytes (lengths above 4095 use the 32-bit length escape in the first frame), classic
  * CAN frames (8 bytes) and CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this
  * link sends (8 = classic, the default); received frames of either kind are always accepted. The
- * receive buffer the caller provides limits what can be received. cfg.brs sets the CAN FD
- * bit-rate-switch flag on sent frames (the flag only: nothing here models bit timing). Not
- * implemented: the N_As / N_Ar bus-level confirmation timers. Written from public
+ * receive buffer the caller provides limits what can be received. With cfg.tx_confirm the caller
+ * reports each frame actually sent (isotp_tx_confirm) and the N_As / N_Ar timers apply. cfg.brs sets the CAN FD
+ * bit-rate-switch flag on sent frames (the flag only: nothing here models bit timing). Written from public
  * descriptions of the protocol, not from the (paid) standard text. Cross-checked against the
  * python-can-isotp library (scripts/crosscheck_isotp.py); not tested on real hardware or
  * against a commercial diagnostic stack.
@@ -49,7 +49,10 @@ typedef enum {
     ISOTP_ERR_PEER_OVERFLOW,   /**< peer answered our first frame with FC overflow; send aborted */
     ISOTP_ERR_WFT_EXCEEDED,    /**< peer sent too many consecutive FC wait frames; send aborted */
     ISOTP_ERR_INVALID_FS,      /**< FC with a reserved flow status; send aborted */
-    ISOTP_ERR_NO_MESSAGE       /**< isotp_receive() with nothing to read */
+    ISOTP_ERR_NO_MESSAGE,      /**< isotp_receive() with nothing to read */
+    ISOTP_ERR_TIMEOUT_AS,      /**< sender: a data frame was not confirmed sent within N_As; send aborted */
+    ISOTP_ERR_TIMEOUT_AR,      /**< receiver: a flow control frame was not confirmed within N_Ar; reception aborted */
+    ISOTP_ERR_NOT_PENDING      /**< isotp_tx_confirm() with no frame waiting for confirmation */
 } isotp_status_t;
 
 /**
@@ -70,6 +73,9 @@ typedef struct {
     uint8_t  stmin;       /**< STmin we advertise: 0..0x7F ms, or 0xF1..0xF9 = 100..900 us */
     uint32_t n_bs_ms;     /**< sender: max wait for a FC frame */
     uint32_t n_cr_ms;     /**< receiver: max wait between consecutive frames */
+    bool     tx_confirm;  /**< wait for isotp_tx_confirm() after every frame (enables N_As / N_Ar) */
+    uint32_t n_as_ms;     /**< with tx_confirm: max time for a data frame (SF/FF/CF) to be confirmed sent */
+    uint32_t n_ar_ms;     /**< with tx_confirm: max time for a flow control frame to be confirmed sent */
     uint8_t  wft_max;     /**< sender: max consecutive FC "wait" frames tolerated */
     bool     pad_enabled; /**< pad every frame to 8 bytes with pad_byte */
     uint8_t  pad_byte;    /**< also fills the padding CAN FD frames need to reach a legal length */
@@ -100,6 +106,8 @@ typedef struct {
     uint32_t         rx_deadline;
     bool             fc_pending;
     uint8_t          fc_status;
+    uint8_t          in_flight;        /**< with tx_confirm: 0 none, 1 data frame, 2 flow control frame */
+    uint32_t         confirm_deadline; /**< N_As or N_Ar deadline of the frame in flight */
 } isotp_link_t;
 
 const char *isotp_strerror(isotp_status_t status);
@@ -135,7 +143,16 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
 /** Copy a completed message into `out` and free the receive buffer. */
 isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint32_t out_cap, uint32_t *len);
 
-/** True while a message is being sent. */
+/**
+ * With cfg.tx_confirm: the frame most recently returned by isotp_poll() has been sent on the bus
+ * (call it from the CAN driver's transmit-complete event). Until then the link hands out no
+ * further frame; N_Bs, N_Cr and STmin count from this moment. If the confirmation does not come
+ * within N_As (data frame) or N_Ar (flow control), isotp_poll() aborts the transfer with
+ * TIMEOUT_AS / TIMEOUT_AR and a late confirmation gets NOT_PENDING. Errors: NULL_ARG, NOT_PENDING.
+ */
+isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms);
+
+/** True while a message is being sent (with tx_confirm: until its last frame is confirmed). */
 bool isotp_tx_busy(const isotp_link_t *link);
 
 /** True if a complete message is waiting to be read. */

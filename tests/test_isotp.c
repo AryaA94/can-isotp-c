@@ -1524,6 +1524,184 @@ static void test_brs_sender_with_classic_peer(void)
     TEST_ASSERT_TRUE(a_frames > 2U);
 }
 
+/* ---------------------------------------------------------------- transmit confirmation, N_As / N_Ar */
+static void test_tx_confirm_config_rules(void)
+{
+    isotp_link_t l;
+    TEST_ASSERT_EQUAL_UINT32(1000, cb.n_as_ms);
+    TEST_ASSERT_EQUAL_UINT32(1000, cb.n_ar_ms);
+    cb.n_as_ms = 0U; /* ignored while tx_confirm is off */
+    OK(isotp_init(&l, &cb, lbuf, 10));
+    cb.tx_confirm = true;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.n_as_ms = 1000U;
+    cb.n_ar_ms = 0x80000000U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.n_ar_ms = 0U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.n_as_ms = 0x80000000U;
+    cb.n_ar_ms = 1000U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.n_as_ms = 1000U;
+    cb.n_ar_ms = 0x7FFFFFFFU;
+    OK(isotp_init(&l, &cb, lbuf, 10));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_tx_confirm(NULL, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NOT_PENDING, isotp_tx_confirm(&l, 0)); /* nothing sent yet */
+}
+
+/* With confirmations (on the next tick, or 3 ms later) every transfer still works, both ways. */
+static void test_tx_confirm_transfers(void)
+{
+    const uint32_t delays[2] = {0, 3};
+    for (unsigned d = 0; d < 2; d++) {
+        for (uint32_t len = 1; len <= 300; len += (len < 20U) ? 1U : 37U) {
+            setUp();
+            ca.tx_confirm = cb.tx_confirm = true;
+            cb.block_size = ca.block_size = 2U;
+            start();
+            bus.confirm_delay[0] = bus.confirm_delay[1] = delays[d];
+            transfer_ok(len & 1U, len, len);
+        }
+    }
+}
+
+/* Only one frame in flight; a single frame keeps the sender busy until it is confirmed. */
+static void test_tx_confirm_one_frame_in_flight(void)
+{
+    cb.tx_confirm = true;
+    link_init();
+    fill(msg, 3, 1);
+    OK(isotp_send(&L, msg, 3, 0));
+    bool have = false;
+    (void)poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_TRUE(isotp_tx_busy(&L)); /* SF handed out, not yet on the bus */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_BUSY, isotp_send(&L, msg, 3, 0));
+    OK(isotp_tx_confirm(&L, 2));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NOT_PENDING, isotp_tx_confirm(&L, 3)); /* confirmed once only */
+
+    fill(msg, 20, 2);
+    OK(isotp_send(&L, msg, 20, 10));
+    (void)poll_frame(10, &have); /* FF */
+    TEST_ASSERT_TRUE(have);
+    const uint8_t cts[3] = {0x30, 0, 0};
+    feed(3, cts, ISOTP_OK); /* even with the FC already here, the next CF waits for the FF's confirmation */
+    (void)poll_frame(11, &have);
+    TEST_ASSERT_FALSE(have);
+    OK(isotp_tx_confirm(&L, 12));
+    const can_frame_t cf = poll_frame(12, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x21, cf.data[0]);
+}
+
+/* N_As: a data frame never confirmed aborts the send exactly n_as_ms after it was handed out. */
+static void test_tx_confirm_n_as_timeout(void)
+{
+    cb.tx_confirm = true;
+    cb.n_as_ms    = 50U;
+    link_init();
+    fill(msg, 20, 3);
+    OK(isotp_send(&L, msg, 20, 0));
+    bool have = false;
+    (void)poll_frame(100, &have); /* FF at t = 100 */
+    TEST_ASSERT_TRUE(have);
+    can_frame_t f;
+    OK(isotp_poll(&L, 149, &f, &have));
+    TEST_ASSERT_FALSE(have);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_TIMEOUT_AS, isotp_poll(&L, 150, &f, &have));
+    TEST_ASSERT_FALSE(isotp_tx_busy(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NOT_PENDING, isotp_tx_confirm(&L, 151)); /* too late */
+    OK(isotp_send(&L, msg, 20, 151)); /* the link is usable again */
+}
+
+/* N_Ar: our flow control frame never confirmed aborts the reception after n_ar_ms. */
+static void test_tx_confirm_n_ar_timeout(void)
+{
+    cb.tx_confirm = true;
+    cb.n_ar_ms    = 30U;
+    link_init();
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    feed(8, ff, ISOTP_OK);
+    bool have = false;
+    const can_frame_t fc = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x30, fc.data[0]);
+    can_frame_t f;
+    OK(isotp_poll(&L, 29, &f, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_TIMEOUT_AR, isotp_poll(&L, 30, &f, &have));
+    const uint8_t cf[8] = {0x21, 7, 8, 9, 10, 11, 12, 13};
+    feed(8, cf, ISOTP_OK); /* stray now: ignored */
+    TEST_ASSERT_FALSE(isotp_rx_ready(&L));
+
+    /* an overflow FC (no reception follows it) is confirmed like any other frame */
+    OK(isotp_init(&L, &cb, lbuf, 10)); /* 10-byte buffer, the FF announces 20 */
+    feed(8, ff, ISOTP_ERR_RX_OVERFLOW);
+    const can_frame_t ovf = poll_frame(40, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x32, ovf.data[0]);
+    OK(isotp_tx_confirm(&L, 41));
+    OK(isotp_poll(&L, 1000, &f, &have)); /* nothing left to time out */
+    TEST_ASSERT_FALSE(have);
+}
+
+/* N_Bs, N_Cr and STmin count from the confirmation, not from when the frame was handed out. */
+static void test_tx_confirm_timers_start_at_confirmation(void)
+{
+    can_frame_t f;
+    bool have = false;
+    /* N_Bs: FF handed out at 0, confirmed at 900; n_bs 1000 -> times out at 1900, not 1000 */
+    cb.tx_confirm = true;
+    link_init();
+    fill(msg, 20, 4);
+    OK(isotp_send(&L, msg, 20, 0));
+    (void)poll_frame(0, &have);
+    OK(isotp_tx_confirm(&L, 900));
+    OK(isotp_poll(&L, 1899, &f, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_TIMEOUT_BS, isotp_poll(&L, 1900, &f, &have));
+
+    /* N_Cr: FC handed out at 0, confirmed at 500; n_cr 1000 -> times out at 1500 */
+    link_init();
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    feed(8, ff, ISOTP_OK);
+    (void)poll_frame(0, &have);
+    OK(isotp_tx_confirm(&L, 500));
+    OK(isotp_poll(&L, 1499, &f, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_TIMEOUT_CR, isotp_poll(&L, 1500, &f, &have));
+
+    /* STmin 10 ms: CF1 handed out at 0, confirmed at 5 -> CF2 at 15, not 10 */
+    link_init();
+    fill(msg, 30, 5);
+    OK(isotp_send(&L, msg, 30, 0));
+    (void)poll_frame(0, &have);
+    OK(isotp_tx_confirm(&L, 0));
+    const uint8_t cts[3] = {0x30, 0, 10};
+    feed(3, cts, ISOTP_OK);
+    (void)poll_frame(0, &have); /* CF1 */
+    TEST_ASSERT_TRUE(have);
+    OK(isotp_tx_confirm(&L, 5));
+    (void)poll_frame(14, &have);
+    TEST_ASSERT_FALSE(have);
+    (void)poll_frame(15, &have);
+    TEST_ASSERT_TRUE(have);
+}
+
+/* On the simulated bus: node A's controller never sends (no confirmation); A reports N_As, B sees nothing. */
+static void test_tx_confirm_lost_frame_on_the_bus(void)
+{
+    ca.tx_confirm = true;
+    ca.n_as_ms    = 40U;
+    start();
+    bus.confirm_delay[0] = SIM_NO_CONFIRM;
+    fill(msg, 100, 6);
+    OK(isotp_send(&bus.node[0], msg, 100, bus.now));
+    const uint32_t used = sim_run_until_quiet(&bus, 1000U);
+    TEST_ASSERT_TRUE(sim_has_err(&bus, 0, ISOTP_ERR_TIMEOUT_AS));
+    TEST_ASSERT_EQUAL_UINT(0, bus.n_err[1]);
+    TEST_ASSERT_EQUAL_UINT32(41, used); /* the FF at tick 0, the timeout on the poll at tick 40 */
+    TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1597,5 +1775,12 @@ int main(void)
     RUN_TEST(test_brs_config_rule);
     RUN_TEST(test_brs_on_every_frame_both_directions);
     RUN_TEST(test_brs_sender_with_classic_peer);
+    RUN_TEST(test_tx_confirm_config_rules);
+    RUN_TEST(test_tx_confirm_transfers);
+    RUN_TEST(test_tx_confirm_one_frame_in_flight);
+    RUN_TEST(test_tx_confirm_n_as_timeout);
+    RUN_TEST(test_tx_confirm_n_ar_timeout);
+    RUN_TEST(test_tx_confirm_timers_start_at_confirmation);
+    RUN_TEST(test_tx_confirm_lost_frame_on_the_bus);
     return UNITY_END();
 }
