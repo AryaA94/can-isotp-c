@@ -90,6 +90,20 @@ A  20 21 m5 m6                CF  to node 0x20, sequence number 1, last 2 bytes
 The library does not build ids: the 29-bit id layouts usually paired with these schemes (for example
 `0x18CE<target><source>` for mixed addressing) are set by the caller in `tx_id` and `rx_id`.
 
+### Physical and functional addressing
+
+Physical messages go to one node (`tx_id` / `rx_id`). A functional message goes to every node listening on a
+shared id, for example a tester sending "tester present" to all ECUs on `0x7DF`, or `0x18DB<target><source>` with
+29-bit ids. With `cfg.func_tx` a link can send one with `isotp_send_functional()` on `cfg.func_tx_id`; with
+`cfg.func_rx` it accepts them on `cfg.func_rx_id`. Functional messages are single frames only (7 bytes on
+classic CAN, up to 62 on CAN FD), so longer ones are refused when sending and first or consecutive frames on the
+functional id are ignored. Received functional messages go into a separate 62-byte buffer inside the link and are
+read with `isotp_receive_functional()`, so a functional request in the middle of a physical download does not
+disturb the download. Flow control always answers on the physical id.
+
+Classic CAN and CAN FD frames are kept apart in the same spirit: while a message is being received, a frame of the
+other format neither ends it nor becomes part of it.
+
 ### Transmit confirmation (N_As, N_Ar)
 
 By default a frame counts as sent the moment `isotp_poll()` hands it out. On a real controller it may wait in a
@@ -188,7 +202,10 @@ frames the two libraries produce for the same message must be byte-identical (pa
   sends (flow control included, refused on a classic link), and received frames are accepted with or without
   it. The simulation has no bit timing, so the faster data phase is not modelled. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
   parser and the log reader are classic CAN only.
-- Functional (one-to-many) addressing is not treated specially: a link talks to one peer.
+- Functional addressing is limited to normal addressing; with extended or mixed addressing `isotp_init`
+  refuses it.
+- A classic frame that arrives while a CAN FD message is being received (or the other way round) is dropped,
+  not kept for later: there is one physical receive buffer.
 - The N_As / N_Ar timers were checked only on the simulated bus, where a confirmation can be delayed or never
   given; no real CAN controller or driver was used, and no independent implementation was compared.
 - STmin of 100 to 900 microseconds is rounded up to 1 ms, because time is in whole milliseconds.
