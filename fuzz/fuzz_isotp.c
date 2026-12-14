@@ -90,6 +90,7 @@ static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
     const unsigned dl = l->cfg.tx_dl;
     CHECK(f->dlc >= 1U && f->dlc <= dl);
     CHECK(f->fd == (dl > 8U));
+    CHECK(f->brs == (f->fd && l->cfg.brs)); /* bit-rate switch on every frame of a BRS link, never classic */
     CHECK(can_frame_validate(f) == CAN_OK);
     if (l->cfg.pad_enabled) {
         CHECK(dl == 8U ? f->dlc == 8U : f->dlc >= 8U);
@@ -141,6 +142,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.extended        = (flags & 1U) != 0U;
     cfg.tx_dl           = legal_dl[(flags >> 2) & 7U];
     cfg.pad_enabled     = (flags & 2U) != 0U;
+    cfg.brs             = (flags & 0x80U) != 0U; /* refused by isotp_init on a classic link */
     const unsigned mode = (flags >> 5) & 3U; /* 0 normal, 1 extended, 2 mixed, 3 normal */
     cfg.addressing      = mode == 1U ? ISOTP_ADDR_EXTENDED : mode == 2U ? ISOTP_ADDR_MIXED : ISOTP_ADDR_NORMAL;
     cfg.tx_addr         = mode == 1U ? 0xF1U : 0x99U;
@@ -195,6 +197,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             for (unsigned k = 0; k < CAN_FD_MAX_DLC; k++) {
                 f.data[k] = rd8(&r);
             }
+            f.brs = (sel & 0x10U) != 0U; /* also on classic frames, which makes them invalid */
             if (link.cfg.addressing != ISOTP_ADDR_NORMAL && (sel & 8U) == 0U) {
                 f.data[0] = link.cfg.rx_addr; /* mostly addressed to us */
             }

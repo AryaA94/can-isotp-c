@@ -36,7 +36,8 @@ typedef struct {
 static bool fault_filter(void *ctx, unsigned seq, unsigned from, can_frame_t *f)
 {
     plan_t *p = ctx;
-    (void)from;
+    const isotp_config_t *c = &bus.node[from].cfg;
+    CHECK(f->fd == (c->tx_dl > 8U) && f->brs == (f->fd && c->brs)); /* each frame in its sender's format */
     if (seq >= p->n) {
         return true;
     }
@@ -93,6 +94,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         ca.addressing = cb.addressing = ISOTP_ADDR_MIXED;
         ca.tx_addr = ca.rx_addr = cb.tx_addr = cb.rx_addr = 0x99U;
     }
+    /* bit-rate switch on each CAN FD sender, from data[3] (its low bits pick STmin) */
+    ca.brs = ca.tx_dl > 8U && (data[3] & 0x40U) != 0U;
+    cb.brs = cb.tx_dl > 8U && (data[3] & 0x80U) != 0U;
     ca.n_bs_ms = cb.n_bs_ms = 300U; /* short, so lost frames end quickly */
     ca.n_cr_ms = cb.n_cr_ms = 300U;
 
