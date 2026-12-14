@@ -14,7 +14,8 @@
  *        (fd defaults to 1 when the data is longer than 8 bytes, else 0; the frame's id is
  *         29-bit when the link was set up with ext_id 1)
  *   POLL <now_ms>    -> FRAME <id hex> <hex data> <fd 0|1> <brs 0|1> | NONE | ERR <name>
- *   FUNC <tx_id hex or -> <rx_id hex or ->   (after INIT: functional ids, - = off) -> OK | ERR <name>
+ *   FUNC <tx_id hex or -> <rx_id hex or -> [tx_addr hex rx_addr hex]
+ *        (after INIT: functional ids, - = off; the addresses are for extended addressing) -> OK | ERR <name>
  *   SENDF <hex payload>                     (functional single frame)           -> OK | ERR <name>
  *   RECVF                                                                   -> MSG <hex> | NONE
  *   CONFIRM <now_ms>                                                        -> OK | ERR <name>
@@ -174,11 +175,12 @@ int main(void)
                     puts("NONE");
                 }
             }
-        } else if (strcmp(cmd, "FUNC") == 0 && nt == 3) {
-            unsigned long fid_tx = 0UL, fid_rx = 0UL;
+        } else if (strcmp(cmd, "FUNC") == 0 && (nt == 3 || nt == 5)) {
+            unsigned long fid_tx = 0UL, fid_rx = 0UL, fa_tx = 0UL, fa_rx = 0UL;
             const bool    tx_on = strcmp(tok[1], "-") != 0, rx_on = strcmp(tok[2], "-") != 0;
             if ((tx_on && parse_num(tok[1], 16, 0x1FFFFFFFUL, &fid_tx)) ||
-                (rx_on && parse_num(tok[2], 16, 0x1FFFFFFFUL, &fid_rx))) {
+                (rx_on && parse_num(tok[2], 16, 0x1FFFFFFFUL, &fid_rx)) ||
+                (nt == 5 && (parse_num(tok[3], 16, 255, &fa_tx) || parse_num(tok[4], 16, 255, &fa_rx)))) {
                 puts("ERR usage");
             } else {
                 isotp_config_t cfg = last_cfg;
@@ -186,6 +188,8 @@ int main(void)
                 cfg.func_tx_id     = (uint32_t)fid_tx;
                 cfg.func_rx        = rx_on;
                 cfg.func_rx_id     = (uint32_t)fid_rx;
+                cfg.func_tx_addr   = (uint8_t)fa_tx;
+                cfg.func_rx_addr   = (uint8_t)fa_rx;
                 const isotp_status_t st = isotp_init(&link_state, &cfg, rx_storage, last_cap);
                 ready = st == ISOTP_OK;
                 reply_status(st);

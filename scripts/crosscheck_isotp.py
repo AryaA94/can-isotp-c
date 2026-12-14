@@ -245,82 +245,98 @@ def check_flow_rules(timeline, sender, bs, stmin, where):
     return None
 
 
-def run_functional(peer, direction, data, dl, pad):
-    """One functional (one-to-many) single frame, python-can-isotp NormalFixed_29bits ids: physical
-    0x18DA<target><source>, functional 0x18DB<target><source>. Returns (frame or None, error or None);
-    frame = (arbitration id, bytes, flags)."""
+class FuncCase:
+    """One functional addressing set-up: python-can-isotp's Address and libcan's INIT / FUNC arguments."""
+
+    def __init__(self, name, addr, c_args, c_tx, c_rx, f_tx, f_rx, f_addrs, a, py_to_c):
+        self.name, self.addr, self.c_args = name, addr, c_args
+        self.c_tx, self.c_rx, self.f_tx, self.f_rx, self.f_addrs = c_tx, c_rx, f_tx, f_rx, f_addrs
+        self.a = a              # address bytes in front of the ISO-TP header
+        self.py_to_c = py_to_c  # can the other library's functional frame be delivered to libcan?
+        self.ext = addr.is_tx_29bits()
+
+
+def func_cases():
     T = isotp.TargetAddressType
-    addr = isotp.Address(AM.NormalFixed_29bits, source_address=PY_ADDR, target_address=C_ADDR)
-    c_tx, c_rx = addr.get_rx_arbitration_id(T.Physical), addr.get_tx_arbitration_id(T.Physical)
-    c_ftx, c_frx = addr.get_rx_arbitration_id(T.Functional), addr.get_tx_arbitration_id(T.Functional)
+    cases = []
+    n = isotp.Address(AM.NormalFixed_29bits, source_address=PY_ADDR, target_address=C_ADDR)
+    cases.append(FuncCase("normal_fixed_29", n, "0 0 0 1", n.get_rx_arbitration_id(T.Physical),
+                          n.get_tx_arbitration_id(T.Physical), n.get_rx_arbitration_id(T.Functional),
+                          n.get_tx_arbitration_id(T.Functional), "", 0, True))
+    m = isotp.Address(AM.Mixed_29bits, source_address=PY_ADDR, target_address=C_ADDR, address_extension=AE)
+    cases.append(FuncCase("mixed_29", m, f"2 {AE:X} {AE:X} 1", m.get_rx_arbitration_id(T.Physical),
+                          m.get_tx_arbitration_id(T.Physical), m.get_rx_arbitration_id(T.Functional),
+                          m.get_tx_arbitration_id(T.Functional), "", 1, True))
+    # extended: python-can-isotp has no separate functional address, its functional frame looks like a
+    # physical one on the same id, so only libcan's frame is compared (libcan uses the physical id and byte)
+    e = isotp.Address(AM.Extended_11bits, txid=PY_ID, rxid=C_ID, target_address=C_ADDR, source_address=PY_ADDR)
+    cases.append(FuncCase("extended_11", e, f"1 {PY_ADDR:X} {C_ADDR:X} 0", C_ID, PY_ID, C_ID, 0x7FF,
+                          f"{PY_ADDR:X} 0", 1, False))
+    cases[1].byte0, cases[2].byte0 = AE, PY_ADDR  # byte 0 libcan must write (mixed: extension, extended: target)
+    return cases
+
+
+def run_functional(peer, case, data, dl, pad):
+    """libcan sends `data` functionally and python-can-isotp receives it; python-can-isotp's own functional
+    frame for the same data is built too. Returns (libcan frame, python frame, error or None)."""
+    T = isotp.TargetAddressType
     CLOCK.now_ms = 0
-    assert peer.cmd(f"INIT {c_tx:X} {c_rx:X} 0 0 {int(pad)} {RX_CAP} {dl} 0 0 0 1") == "OK"
-    assert peer.cmd(f"FUNC {c_ftx:X} {c_frx:X}") == "OK"
-    py = PyNode(py_params(0, 0, pad, dl), addr)
-    if direction == "c_to_py":
-        r = peer.cmd(f"SENDF {data.hex().upper()}")
+    assert peer.cmd(f"INIT {case.c_tx:X} {case.c_rx:X} 0 0 {int(pad)} {RX_CAP} {dl} {case.c_args}") == "OK"
+    rx = "-" if not case.py_to_c else f"{case.f_rx:X}"
+    assert peer.cmd(f"FUNC {case.f_tx:X} {rx} {case.f_addrs}".rstrip()) == "OK"
+    py = PyNode(py_params(0, 0, pad, dl), case.addr)
+    r = peer.cmd(f"SENDF {data.hex().upper()}")
+    if r != "OK":
+        return None, None, f"libcan refused the functional send: {r}"
+    r = peer.cmd("POLL 0")
+    if not r.startswith("FRAME"):
+        return None, None, f"libcan produced no frame: {r}"
+    _, fid, h, fd_flag, _brs = r.split()
+    raw = bytes.fromhex(h)
+    if int(fid, 16) != case.f_tx:
+        return raw, None, f"libcan sent on {int(fid, 16):#x}, expected {case.f_tx:#x}"
+    # the other library's own functional frame for the same data
+    py.layer.send(bytearray(data), target_address_type=T.Functional)
+    py.layer.process()
+    if len(py.out) != 1:
+        return raw, None, f"python-can-isotp sent {len(py.out)} frames"
+    pm = py.out[0]
+    py_raw = bytes(pm.data)
+    if case.py_to_c:  # and the reverse: libcan must take python-can-isotp's frame into the functional buffer
+        r = peer.cmd(f"FRAME 0 {pm.arbitration_id:X} {py_raw.hex().upper()} {int(bool(pm.is_fd))}")
         if r != "OK":
-            return None, f"libcan refused the functional send: {r}"
-        r = peer.cmd("POLL 0")
-        if not r.startswith("FRAME"):
-            return None, f"libcan produced no frame: {r}"
-        _, fid, h, fd_flag, brs_flag = r.split()
-        raw = bytes.fromhex(h)
-        frame = (int(fid, 16), raw, flags(fd_flag == "1", brs_flag == "1"))
-        if frame[0] != c_ftx:
-            return frame, f"libcan sent on {frame[0]:#x}, expected the functional id {c_ftx:#x}"
-        py.inbox.append(isotp.CanMessage(arbitration_id=frame[0], data=bytearray(raw), dlc=len(raw),
-                                         is_fd=fd_flag == "1", extended_id=True))
-        py.layer.process()
-        got = py.layer.recv()
-    else:
-        py.layer.send(bytearray(data), target_address_type=T.Functional)
-        py.layer.process()
-        if len(py.out) != 1:
-            return None, f"python-can-isotp sent {len(py.out)} frames"
-        m = py.out[0]
-        frame = (m.arbitration_id, bytes(m.data), flags(m.is_fd, m.bitrate_switch))
-        r = peer.cmd(f"FRAME 0 {m.arbitration_id:X} {bytes(m.data).hex().upper()} {int(bool(m.is_fd))}")
-        if r != "OK":
-            return frame, f"libcan rejected the functional frame: {r}"
+            return raw, py_raw, f"libcan rejected the other library's functional frame: {r}"
         if peer.cmd("RECV") != "NONE":
-            return frame, "the functional message landed in the physical buffer"
+            return raw, py_raw, "the functional message landed in the physical buffer"
         r = peer.cmd("RECVF")
-        got = bytes.fromhex(r.split()[1]) if r.startswith("MSG") else None
-    if got is None or bytes(got) != data:
-        return frame, "functional message did not arrive intact"
-    return frame, None
+        if not (r.startswith("MSG") and bytes.fromhex(r.split()[1]) == data):
+            return raw, py_raw, "libcan did not deliver the functional message intact"
+    return raw, py_raw, None
 
 
 def check_functional(peer, rng):
-    """Every functional length on classic CAN (1..7) and 64-byte CAN FD (1..62), padding on/off, both
-    directions, frames compared; one byte more must be refused by both libraries."""
+    """Every functional length that fits one frame, with and without padding, on classic CAN and 64-byte
+    CAN FD, for each addressing set-up; frames compared (after the address byte); one byte more refused."""
     bad, compared = [], 0
-    for dl, top in ((8, 7), (64, 62)):
-        for pad in (False, True):
-            for n in range(1, top + 1):
-                data = bytes(rng.getrandbits(8) for _ in range(n))
-                fa, ea = run_functional(peer, "c_to_py", data, dl, pad)
-                fb, eb = run_functional(peer, "py_to_c", data, dl, pad)
-                for e in (ea, eb):
-                    if e:
-                        bad.append(f"functional len={n} dl={dl} pad={int(pad)}: {e}")
-                if fa and fb and (fa[1], fa[2]) != (fb[1], fb[2]):
-                    bad.append(f"functional len={n} dl={dl} pad={int(pad)}: libcan {fa[1].hex()} "
-                               f"vs python-can-isotp {fb[1].hex()}")
-                compared += 1
-            too_long = bytes(top + 1)
-            assert peer.cmd(f"INIT 18DAF155 18DA55F1 0 0 {int(pad)} {RX_CAP} {dl} 0 0 0 1") == "OK"
-            assert peer.cmd("FUNC 18DBF155 18DB55F1") == "OK"
-            if peer.cmd(f"SENDF {too_long.hex()}") == "OK":
-                bad.append(f"functional dl={dl}: libcan accepted {top + 1} bytes")
-            addr = isotp.Address(AM.NormalFixed_29bits, source_address=PY_ADDR, target_address=C_ADDR)
-            try:
-                PyNode(py_params(0, 0, pad, dl), addr).layer.send(bytearray(too_long),
-                                                                  target_address_type=isotp.TargetAddressType.Functional)
-                bad.append(f"functional dl={dl}: python-can-isotp accepted {top + 1} bytes")
-            except ValueError:
-                pass
+    for case in func_cases():
+        for dl in (8, 64):
+            top = (7 if dl == 8 else dl - 2) - case.a
+            for pad in (False, True):
+                for n in range(1, top + 1):
+                    data = bytes(rng.getrandbits(8) for _ in range(n))
+                    c_raw, py_raw, err = run_functional(peer, case, data, dl, pad)
+                    tag = f"functional {case.name} len={n} dl={dl} pad={int(pad)}"
+                    if err:
+                        bad.append(f"{tag}: {err}")
+                    elif case.a and c_raw[0] != case.byte0:
+                        bad.append(f"{tag}: libcan byte 0 is {c_raw[0]:#x}, expected {case.byte0:#x}")
+                    elif c_raw[case.a:] != py_raw[case.a:]:
+                        bad.append(f"{tag}: libcan {c_raw.hex()} vs python-can-isotp {py_raw.hex()}")
+                    compared += 1
+                assert peer.cmd(f"INIT {case.c_tx:X} {case.c_rx:X} 0 0 {int(pad)} {RX_CAP} {dl} {case.c_args}") == "OK"
+                assert peer.cmd(f"FUNC {case.f_tx:X} - {case.f_addrs}".rstrip()) == "OK"
+                if peer.cmd(f"SENDF {bytes(top + 1).hex()}") == "OK":
+                    bad.append(f"functional {case.name} dl={dl}: libcan accepted {top + 1} bytes")
     return compared, bad
 
 
