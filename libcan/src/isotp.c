@@ -112,13 +112,15 @@ static void make_frame(const isotp_link_t *l, can_frame_t *f, const uint8_t *hdr
     }
     memset(f, 0, sizeof *f);
     /* only the functional message's own frame goes to func_tx_id; flow control always answers physically */
-    f->id       = (l->tx_func && (hdr[0] >> 4) != PCI_FC) ? l->cfg.func_tx_id : l->cfg.tx_id;
+    const bool func = l->tx_func && (hdr[0] >> 4) != PCI_FC;
+    f->id           = func ? l->cfg.func_tx_id : l->cfg.tx_id;
     f->extended = l->cfg.extended;
     f->fd       = l->cfg.tx_dl > CAN_MAX_DLC;
     f->brs      = f->fd && l->cfg.brs;
     f->dlc      = dlc;
     memset(f->data, l->cfg.pad_byte, dlc);
-    f->data[0] = l->cfg.tx_addr; /* overwritten by the header in normal addressing */
+    /* address byte (overwritten by the header in normal addressing); EXTENDED functional: its own */
+    f->data[0] = (func && l->cfg.addressing == ISOTP_ADDR_EXTENDED) ? l->cfg.func_tx_addr : l->cfg.tx_addr;
     memcpy(&f->data[a], hdr, hdr_len);
     if (n > 0U) {
         memcpy(&f->data[a + hdr_len], payload, n);
@@ -162,12 +164,11 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
         (cfg->addressing == ISOTP_ADDR_MIXED && cfg->tx_addr != cfg->rx_addr)) {
         return ISOTP_ERR_INVALID_CONFIG;
     }
-    /* functional addressing: normal addressing only; a functional id the physical one cannot shadow */
-    if ((cfg->func_tx || cfg->func_rx) && cfg->addressing != ISOTP_ADDR_NORMAL) {
-        return ISOTP_ERR_INVALID_CONFIG;
-    }
+    /* functional addressing: the functional receive id must not shadow the physical one. Only EXTENDED
+     * addressing can share the id (its address byte tells them apart). */
+    const bool func_shared_ok = cfg->addressing == ISOTP_ADDR_EXTENDED && cfg->func_rx_addr != cfg->rx_addr;
     if ((cfg->func_tx && cfg->func_tx_id > max_id) ||
-        (cfg->func_rx && (cfg->func_rx_id > max_id || cfg->func_rx_id == cfg->rx_id))) {
+        (cfg->func_rx && (cfg->func_rx_id > max_id || (cfg->func_rx_id == cfg->rx_id && !func_shared_ok)))) {
         return ISOTP_ERR_INVALID_CONFIG;
     }
     if (cfg->tx_id > max_id || cfg->rx_id > max_id || (cfg->tx_id == cfg->rx_id && !shared_id_ok) ||
@@ -236,7 +237,7 @@ isotp_status_t isotp_send_functional(isotp_link_t *link, const uint8_t *data, ui
     if (!link->cfg.func_tx) {
         return ISOTP_ERR_INVALID_CONFIG;
     }
-    if (len == 0U || len > sf_capacity(link->cfg.tx_dl, 0U)) {
+    if (len == 0U || len > sf_capacity(link->cfg.tx_dl, addr_len(&link->cfg))) {
         return ISOTP_ERR_INVALID_LENGTH; /* functional messages are single frames only */
     }
     if (isotp_tx_busy(link)) {
@@ -573,22 +574,28 @@ static isotp_status_t tx_flow_control(isotp_link_t *l, const uint8_t *d, uint8_t
 /* A frame on the functional id: only single frames exist there, and they have their own buffer. */
 static isotp_status_t rx_functional(isotp_link_t *l, const can_frame_t *f)
 {
-    if (f->dlc == 0U) {
-        return ISOTP_ERR_INVALID_FRAME;
+    const uint8_t a = addr_len(&l->cfg);
+    if (l->cfg.addressing == ISOTP_ADDR_MIXED && (f->dlc == 0U || f->data[0] != l->cfg.rx_addr)) {
+        return ISOTP_OK; /* mixed: the extension byte must match too (extended was checked by the caller) */
     }
-    if ((f->data[0] >> 4) != PCI_SF) {
+    if (f->dlc <= a) {
+        return ISOTP_ERR_INVALID_FRAME; /* no PCI byte */
+    }
+    const uint8_t *d = &f->data[a];
+    const uint8_t  n = (uint8_t)(f->dlc - a);
+    if ((d[0] >> 4) != PCI_SF) {
         return ISOTP_OK; /* multi-frame functional messages do not exist: ignored */
     }
     uint8_t              len = 0U;
     uint8_t              off = 0U;
-    const isotp_status_t st  = parse_single_frame(f->data, f->dlc, f->dlc, &len, &off);
+    const isotp_status_t st  = parse_single_frame(d, n, f->dlc, &len, &off);
     if (st != ISOTP_OK) {
         return st;
     }
     if (l->func_ready) {
         return ISOTP_ERR_RX_OVERRUN; /* the previous functional message was not read */
     }
-    memcpy(l->func_buf, &f->data[off], len); /* len <= 62 = sizeof func_buf (64-byte frame, 2-byte header) */
+    memcpy(l->func_buf, &d[off], len); /* len <= 62 = sizeof func_buf (64-byte frame, 2-byte header) */
     l->func_len   = len;
     l->func_ready = true;
     return ISOTP_OK;
@@ -606,7 +613,12 @@ isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint
         return ISOTP_OK; /* not addressed to this link */
     }
     if (link->cfg.func_rx && frame->id == link->cfg.func_rx_id) {
-        return rx_functional(link, frame);
+        /* NORMAL / MIXED: the id alone says functional. EXTENDED: byte 0 must be our functional address
+         * (the id may be the physical one too; anything else falls through to the physical checks). */
+        if (link->cfg.addressing != ISOTP_ADDR_EXTENDED ||
+            (frame->dlc > 0U && frame->data[0] == link->cfg.func_rx_addr)) {
+            return rx_functional(link, frame);
+        }
     }
     if (frame->id != link->cfg.rx_id) {
         return ISOTP_OK; /* not addressed to this link */

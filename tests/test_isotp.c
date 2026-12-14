@@ -1784,9 +1784,21 @@ static void test_functional_config_rules(void)
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
     cb.func_tx_id = 0x7E8U; /* the physical tx id may double as the functional one */
     OK(isotp_init(&l, &cb, lbuf, 10));
+    /* with mixed addressing the functional id must still differ from the physical one */
     cb.addressing = ISOTP_ADDR_MIXED;
     cb.tx_addr = cb.rx_addr = 0x99U;
-    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10)); /* normal addressing only */
+    cb.func_rx_id = cb.rx_id;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.func_rx_id = 0x7DFU;
+    OK(isotp_init(&l, &cb, lbuf, 10));
+    /* extended addressing may share the id, if the functional address differs from our own */
+    cb.addressing = ISOTP_ADDR_EXTENDED;
+    cb.tx_addr = 0x10U; cb.rx_addr = 0x20U;
+    cb.func_rx_id = cb.rx_id;
+    cb.func_rx_addr = 0x20U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.func_rx_addr = 0xFFU;
+    OK(isotp_init(&l, &cb, lbuf, 10));
 }
 
 /* Functional sends are single frames on func_tx_id; longer messages are refused. */
@@ -1931,6 +1943,117 @@ static void test_classic_and_fd_frames_do_not_mix_in_one_message(void)
     TEST_ASSERT_TRUE(isotp_rx_ready(&L));
 }
 
+/* ---------------------------------------------------------------- functional + extended / mixed addressing */
+/* Mixed: the same extension byte, the functional message on its own id; one byte less per frame. */
+static void test_functional_with_mixed_addressing(void)
+{
+    ca.addressing = cb.addressing = ISOTP_ADDR_MIXED;
+    ca.tx_addr = ca.rx_addr = cb.tx_addr = cb.rx_addr = 0x99U;
+    ca.func_tx = true;  ca.func_tx_id = 0x7DFU;
+    cb.func_rx = true;  cb.func_rx_id = 0x7DFU;
+    ca.pad_enabled = cb.pad_enabled = false;
+    start();
+    const uint8_t req[6] = {1, 2, 3, 4, 5, 6};
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send_functional(&bus.node[0], req, 7, 0)); /* 6 fit */
+    OK(isotp_send_functional(&bus.node[0], req, 6, bus.now));
+    sim_run_until_quiet(&bus, 100U);
+    TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
+    const can_frame_t *f = &bus.trace[0].frame;
+    TEST_ASSERT_EQUAL_HEX32(0x7DF, f->id);
+    const uint8_t want[8] = {0x99, 0x06, 1, 2, 3, 4, 5, 6};
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(want, f->data, 8);
+    uint32_t n = 0;
+    OK(isotp_receive_functional(&bus.node[1], got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(6, n);
+    TEST_ASSERT_EQUAL_MEMORY(req, got, 6);
+    TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));
+    /* a functional frame whose extension byte is wrong is not ours */
+    isotp_link_t l;
+    OK(isotp_init(&l, &cb, lbuf, sizeof lbuf));
+    const uint8_t other[8] = {0x98, 0x02, 7, 8, 0, 0, 0, 0};
+    can_frame_t g = mkf(0x7DF, 8, other);
+    OK(isotp_on_frame(&l, &g, 0));
+    TEST_ASSERT_FALSE(isotp_func_rx_ready(&l));
+    g = mkf(0x7DF, 0, other); /* an empty frame carries no extension byte: not ours */
+    OK(isotp_on_frame(&l, &g, 0));
+    TEST_ASSERT_FALSE(isotp_func_rx_ready(&l));
+    transfer_ok(1, 100, 5); /* physical transfers still work, flow control on the physical id */
+}
+
+/* Extended: functional messages carry their own target address, here on the SAME CAN id as physical
+ * traffic; the address byte tells them apart, also while a physical download is in progress. */
+static void test_functional_with_extended_addressing_on_a_shared_id(void)
+{
+    cb.addressing = ISOTP_ADDR_EXTENDED;
+    cb.tx_addr = 0x10U; cb.rx_addr = 0x20U; /* we are node 0x20 */
+    cb.tx_id = 0x600U; cb.rx_id = 0x600U;
+    cb.func_rx = true; cb.func_rx_id = 0x600U; cb.func_rx_addr = 0xFFU; /* "all nodes" */
+    link_init();
+    const uint8_t ff[8] = {0x20, 0x10, 0x14, 1, 2, 3, 4, 5}; /* physical: 20 bytes, FF holds 5 */
+    can_frame_t   f = mkf(0x600, 8, ff);
+    OK(isotp_on_frame(&L, &f, 0));
+    const uint8_t fn[4] = {0xFF, 0x02, 0x3E, 0x80}; /* functional tester present */
+    f = mkf(0x600, 4, fn);
+    OK(isotp_on_frame(&L, &f, 1));
+    TEST_ASSERT_TRUE(isotp_func_rx_ready(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_RECEIVING, L.rx_state); /* the download is untouched */
+    uint32_t n = 0;
+    OK(isotp_receive_functional(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(2, n);
+    TEST_ASSERT_EQUAL_HEX8(0x3E, got[0]);
+    const uint8_t no[4] = {0x30, 0x02, 0x3E, 0x80}; /* another node's address: ignored */
+    f = mkf(0x600, 4, no);
+    OK(isotp_on_frame(&L, &f, 2));
+    TEST_ASSERT_FALSE(isotp_func_rx_ready(&L));
+    const uint8_t sf6[8] = {0xFF, 0x07, 1, 2, 3, 4, 5, 6}; /* 7 bytes do not fit with an address byte */
+    f = mkf(0x600, 8, sf6);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 2));
+    const uint8_t only[1] = {0xFF};
+    f = mkf(0x600, 1, only);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 2));
+    f = mkf(0x600, 0, only); /* empty: no address byte, so neither functional nor ours */
+    OK(isotp_on_frame(&L, &f, 2));
+    TEST_ASSERT_FALSE(isotp_func_rx_ready(&L));
+
+    /* sending: byte 0 is the functional target address, and 6 bytes fit on classic CAN */
+    cb.func_tx = true; cb.func_tx_id = 0x600U; cb.func_tx_addr = 0xFFU;
+    link_init();
+    fill(msg, 6, 3);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send_functional(&L, msg, 7, 0));
+    OK(isotp_send_functional(&L, msg, 6, 0));
+    bool have = false;
+    const can_frame_t out = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, out.data[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x06, out.data[1]);
+    OK(isotp_send(&L, msg, 3, 1)); /* physical again: byte 0 is tx_addr */
+    TEST_ASSERT_EQUAL_HEX8(0x10, poll_frame(1, &have).data[0]);
+}
+
+/* CAN FD frames with an address byte: functional single frames up to dl - 3 bytes. */
+static void test_functional_with_addressing_on_can_fd(void)
+{
+    ca.addressing = cb.addressing = ISOTP_ADDR_MIXED;
+    ca.tx_addr = ca.rx_addr = cb.tx_addr = cb.rx_addr = 0x99U;
+    ca.tx_dl = cb.tx_dl = 64U;
+    ca.func_tx = true; ca.func_tx_id = 0x7DFU;
+    cb.func_rx = true; cb.func_rx_id = 0x7DFU;
+    start();
+    fill(msg, 62, 4);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send_functional(&bus.node[0], msg, 62, 0)); /* 61 fit */
+    OK(isotp_send_functional(&bus.node[0], msg, 61, bus.now));
+    sim_run_until_quiet(&bus, 100U);
+    uint32_t n = 0;
+    OK(isotp_receive_functional(&bus.node[1], got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(61, n);
+    TEST_ASSERT_EQUAL_MEMORY(msg, got, 61);
+    const can_frame_t *f = &bus.trace[0].frame;
+    TEST_ASSERT_EQUAL_HEX8(0x99, f->data[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x00, f->data[1]);
+    TEST_ASSERT_EQUAL_HEX8(61, f->data[2]);
+    TEST_ASSERT_EQUAL_UINT8(64, f->dlc);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2018,5 +2141,8 @@ int main(void)
     RUN_TEST(test_functional_request_during_a_physical_transfer);
     RUN_TEST(test_functional_request_on_the_bus);
     RUN_TEST(test_classic_and_fd_frames_do_not_mix_in_one_message);
+    RUN_TEST(test_functional_with_mixed_addressing);
+    RUN_TEST(test_functional_with_extended_addressing_on_a_shared_id);
+    RUN_TEST(test_functional_with_addressing_on_can_fd);
     return UNITY_END();
 }

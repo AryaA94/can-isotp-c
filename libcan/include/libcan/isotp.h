@@ -85,12 +85,17 @@ typedef struct {
     isotp_addressing_t addressing; /**< NORMAL (default), EXTENDED or MIXED */
     uint8_t  tx_addr;     /**< EXTENDED: target address we write in byte 0; MIXED: address extension */
     uint8_t  rx_addr;     /**< byte 0 a received frame must carry (EXTENDED: our own address) */
-    /* Functional (one-to-many) addressing, NORMAL addressing only. Functional messages are single
-     * frames; they have their own receive buffer, so they never disturb a physical transfer. */
+    /* Functional (one-to-many) addressing, with any addressing mode. Functional messages are single
+     * frames; they have their own receive buffer, so they never disturb a physical transfer.
+     * NORMAL: only the id tells them apart. MIXED: same address extension byte, own functional id.
+     * EXTENDED: byte 0 is func_tx_addr / func_rx_addr (the functional target address); the functional
+     * id may equal the physical one when that address byte differs from tx_addr / rx_addr. */
     bool     func_tx;     /**< allow isotp_send_functional(), sent on func_tx_id */
     uint32_t func_tx_id;  /**< e.g. 0x7DF, or 0x18DB<target><source> */
-    bool     func_rx;     /**< accept functional single frames on func_rx_id (must differ from rx_id) */
-    uint32_t func_rx_id;
+    bool     func_rx;     /**< accept functional single frames on func_rx_id */
+    uint32_t func_rx_id;  /**< must differ from rx_id, except EXTENDED with func_rx_addr != rx_addr */
+    uint8_t  func_tx_addr; /**< EXTENDED only: byte 0 of a functional message we send */
+    uint8_t  func_rx_addr; /**< EXTENDED only: byte 0 of a functional message we accept */
 } isotp_config_t;
 
 typedef enum { ISOTP_TX_IDLE = 0, ISOTP_TX_SEND_SF, ISOTP_TX_SEND_FF, ISOTP_TX_WAIT_FC,
