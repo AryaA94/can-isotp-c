@@ -111,6 +111,9 @@ typedef struct {
     uint32_t         tx_len, tx_off;
     uint8_t          tx_sn, tx_bs, tx_bs_left, tx_stmin_ms, tx_wft;
     uint32_t         tx_deadline, tx_next_cf;
+    uint64_t         now_us, tx_next_cf_us; /**< the clock of the current call; STmin gate in microseconds */
+    uint32_t         tx_stmin_us;
+    bool             us_clock;             /**< the last call used a _us function */
     isotp_rx_state_t rx_state;
     uint8_t         *rx_buf;
     uint32_t         rx_cap, rx_len, rx_off;
@@ -170,6 +173,13 @@ isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint32_t out_cap,
  * TIMEOUT_AS / TIMEOUT_AR and a late confirmation gets NOT_PENDING. Errors: NULL_ARG, NOT_PENDING.
  */
 isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms);
+
+/* Microsecond clock. The same functions with a 64-bit time in microseconds: STmin values 0xF1..0xF9 are
+ * then honoured exactly (100..900 us); the millisecond timers (N_Bs, N_Cr, N_As, N_Ar) run from the same
+ * clock. Use one time base per link: either the ms functions or the _us functions. */
+isotp_status_t isotp_poll_us(isotp_link_t *link, uint64_t now_us, can_frame_t *out, bool *have_frame);
+isotp_status_t isotp_on_frame_us(isotp_link_t *link, const can_frame_t *frame, uint64_t now_us);
+isotp_status_t isotp_tx_confirm_us(isotp_link_t *link, uint64_t now_us);
 
 /**
  * Send a functional (one-to-many) request on cfg.func_tx_id. Only a message that fits one single

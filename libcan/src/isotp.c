@@ -93,6 +93,15 @@ static uint8_t stmin_to_ms(uint8_t raw)
     return 127U;
 }
 
+/* The same value in microseconds, for the _us entry points: 0xF1..0xF9 are exactly 100..900 us. */
+static uint32_t stmin_to_us(uint8_t raw)
+{
+    if (raw >= 0xF1U && raw <= 0xF9U) {
+        return (uint32_t)(raw - 0xF0U) * 100U;
+    }
+    return (uint32_t)stmin_to_ms(raw) * 1000U;
+}
+
 /* Build a frame of [address byte] + hdr_len + n bytes. The caller guarantees the total <= cfg.tx_dl.
  * Classic link (tx_dl == 8): padded to 8 bytes if pad_enabled, otherwise exactly hdr_len + n.
  * CAN FD link: rounded up to the next legal CAN FD length (frames of up to 8 bytes keep their
@@ -328,7 +337,9 @@ static isotp_status_t poll_protocol(isotp_link_t *link, uint32_t now_ms, can_fra
         break;
     }
     case ISOTP_TX_SEND_CF: {
-        if (!time_reached(now_ms, link->tx_next_cf)) {
+        const bool cf_due = link->us_clock ? (link->now_us >= link->tx_next_cf_us)
+                                           : time_reached(now_ms, link->tx_next_cf);
+        if (!cf_due) {
             break; /* honour the receiver's STmin */
         }
         const uint32_t remaining = link->tx_len - link->tx_off;
@@ -345,7 +356,8 @@ static isotp_status_t poll_protocol(isotp_link_t *link, uint32_t now_ms, can_fra
             link->tx_state    = ISOTP_TX_WAIT_FC; /* end of block: wait for the next FC */
             link->tx_deadline = now_ms + link->cfg.n_bs_ms;
         } else {
-            link->tx_next_cf = now_ms + link->tx_stmin_ms;
+            link->tx_next_cf    = now_ms + link->tx_stmin_ms;
+            link->tx_next_cf_us = link->now_us + link->tx_stmin_us;
         }
         break;
     }
@@ -357,7 +369,7 @@ static isotp_status_t poll_protocol(isotp_link_t *link, uint32_t now_ms, can_fra
     return ISOTP_OK;
 }
 
-isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame)
+static isotp_status_t poll_impl(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame)
 {
     if (link == NULL || out == NULL || have_frame == NULL) {
         return ISOTP_ERR_NULL_ARG;
@@ -382,7 +394,7 @@ isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out,
     return st;
 }
 
-isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms)
+static isotp_status_t confirm_impl(isotp_link_t *link, uint32_t now_ms)
 {
     if (link == NULL) {
         return ISOTP_ERR_NULL_ARG;
@@ -398,7 +410,8 @@ isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms)
     } else if (link->tx_state == ISOTP_TX_WAIT_FC) {
         link->tx_deadline = now_ms + link->cfg.n_bs_ms;
     } else if (link->tx_state == ISOTP_TX_SEND_CF) {
-        link->tx_next_cf = now_ms + link->tx_stmin_ms;
+        link->tx_next_cf    = now_ms + link->tx_stmin_ms;
+        link->tx_next_cf_us = link->now_us + link->tx_stmin_us;
     } else {
         /* SF or last CF: the message is complete */
     }
@@ -554,7 +567,9 @@ static isotp_status_t tx_flow_control(isotp_link_t *l, const uint8_t *d, uint8_t
         l->tx_bs_left   = d[1];
         l->tx_stmin_ms  = stmin_to_ms(d[2]);
         l->tx_wft       = 0U;
+        l->tx_stmin_us  = stmin_to_us(d[2]);
         l->tx_next_cf   = now_ms; /* first CF of a block may go out at once */
+        l->tx_next_cf_us = l->now_us;
         l->tx_state     = ISOTP_TX_SEND_CF;
         return ISOTP_OK;
     case FS_WAIT:
@@ -604,7 +619,7 @@ static isotp_status_t rx_functional(isotp_link_t *l, const can_frame_t *f)
     return ISOTP_OK;
 }
 
-isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms)
+static isotp_status_t on_frame_impl(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms)
 {
     if (link == NULL || frame == NULL) {
         return ISOTP_ERR_NULL_ARG;
@@ -684,4 +699,60 @@ isotp_status_t isotp_receive_functional(isotp_link_t *link, uint8_t *out, uint32
     *len             = link->func_len;
     link->func_ready = false;
     return ISOTP_OK;
+}
+
+/* ---- clocks ------------------------------------------------------------- */
+/* Every entry point sets the link's clock, then runs the same code. The ms functions behave as before
+ * (STmin of 100..900 us is rounded up to 1 ms); the _us functions time STmin in microseconds and derive
+ * the millisecond timers (N_Bs, N_Cr, N_As, N_Ar) from the same clock. */
+
+#define SET_CLOCK_MS(l, t)  ((l)->us_clock = false, (l)->now_us = (uint64_t)(t) * 1000U)
+#define SET_CLOCK_US(l, t)  ((l)->us_clock = true, (l)->now_us = (t))
+
+isotp_status_t isotp_poll(isotp_link_t *link, uint32_t now_ms, can_frame_t *out, bool *have_frame)
+{
+    if (link != NULL) {
+        SET_CLOCK_MS(link, now_ms);
+    }
+    return poll_impl(link, now_ms, out, have_frame);
+}
+
+isotp_status_t isotp_poll_us(isotp_link_t *link, uint64_t now_us, can_frame_t *out, bool *have_frame)
+{
+    if (link != NULL) {
+        SET_CLOCK_US(link, now_us);
+    }
+    return poll_impl(link, (uint32_t)(now_us / 1000U), out, have_frame);
+}
+
+isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms)
+{
+    if (link != NULL) {
+        SET_CLOCK_MS(link, now_ms);
+    }
+    return on_frame_impl(link, frame, now_ms);
+}
+
+isotp_status_t isotp_on_frame_us(isotp_link_t *link, const can_frame_t *frame, uint64_t now_us)
+{
+    if (link != NULL) {
+        SET_CLOCK_US(link, now_us);
+    }
+    return on_frame_impl(link, frame, (uint32_t)(now_us / 1000U));
+}
+
+isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms)
+{
+    if (link != NULL) {
+        SET_CLOCK_MS(link, now_ms);
+    }
+    return confirm_impl(link, now_ms);
+}
+
+isotp_status_t isotp_tx_confirm_us(isotp_link_t *link, uint64_t now_us)
+{
+    if (link != NULL) {
+        SET_CLOCK_US(link, now_us);
+    }
+    return confirm_impl(link, (uint32_t)(now_us / 1000U));
 }
