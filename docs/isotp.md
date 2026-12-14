@@ -101,6 +101,18 @@ functional id are ignored. Received functional messages go into a separate 62-by
 read with `isotp_receive_functional()`, so a functional request in the middle of a physical download does not
 disturb the download. Flow control always answers on the physical id.
 
+Functional messages also work with extended and mixed addressing, which take one byte of the frame (a classic
+frame then holds 6 data bytes, a CAN FD frame `tx_dl - 3`):
+
+| mode | byte 0 of a functional message | its CAN id |
+|---|---|---|
+| normal | none | `func_tx_id` / `func_rx_id`, different from the physical ids |
+| mixed | the same address extension as physical messages (`tx_addr` / `rx_addr`) | `func_tx_id` / `func_rx_id`, different from the physical ids (for example `0x18CD....` instead of `0x18CE....`) |
+| extended | the functional target address, `func_tx_addr` (sending) and `func_rx_addr` (accepting) | may be the physical id, if `func_rx_addr` differs from `rx_addr`; the address byte then tells functional from physical frames |
+
+A frame on the functional id whose address byte does not match is ignored (it belongs to another node), also in
+the middle of a physical download.
+
 Classic CAN and CAN FD frames are kept apart in the same spirit: while a message is being received, a frame of the
 other format neither ends it nor becomes part of it.
 
@@ -202,8 +214,9 @@ frames the two libraries produce for the same message must be byte-identical (pa
   sends (flow control included, refused on a classic link), and received frames are accepted with or without
   it. The simulation has no bit timing, so the faster data phase is not modelled. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
   parser and the log reader are classic CAN only.
-- Functional addressing is limited to normal addressing; with extended or mixed addressing `isotp_init`
-  refuses it.
+- Functional addressing with extended addressing is only checked against `python-can-isotp` for the frames this
+  library sends: that library has no separate functional address for extended addressing, so its functional frame
+  looks like a physical one. The behaviour for the received side is covered by the unit tests only.
 - A classic frame that arrives while a CAN FD message is being received (or the other way round) is dropped,
   not kept for later: there is one physical receive buffer.
 - The N_As / N_Ar timers were checked only on the simulated bus, where a confirmation can be delayed or never
