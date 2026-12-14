@@ -130,22 +130,23 @@ def flags(is_fd, brs):
     return int(bool(is_fd)) + 2 * int(bool(brs))
 
 
-def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], brs=False, max_ticks=40000):
+def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], brs=False, confirm=False, max_ticks=40000):
     """Returns (timeline, error_text or None). timeline = list of (t, who, bytes, flags)."""
     CLOCK.now_ms = 0
     hexdata = data.hex().upper()
     if direction == "c_to_py":
         # libcan sends; the Python side receives and advertises (bs, stmin)
-        assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} 0 0 {int(pad)} {RX_CAP} {dl} {mode.c_args} {int(brs)}") == "OK"
+        assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} 0 0 {int(pad)} {RX_CAP} {dl} {mode.c_args} {int(brs)} {int(confirm)}") == "OK"
         py = PyNode(py_params(bs, stmin, pad, dl, brs), mode.py_addr)
         assert peer.cmd(f"SEND {hexdata}") == "OK"
     else:
         # Python sends; libcan receives and advertises (bs, stmin)
         assert peer.cmd(f"INIT {mode.c_tx_id:X} {mode.py_tx_id:X} {bs} {stmin} {int(pad)} {RX_CAP} {dl} "
-                        f"{mode.c_args} {int(brs)}") == "OK"
+                        f"{mode.c_args} {int(brs)} {int(confirm)}") == "OK"
         py = PyNode(py_params(0, 0, pad, dl, brs), mode.py_addr)
         py.layer.send(bytearray(data))
     to_c, to_py, timeline, received = [], [], [], None
+    unconfirmed = False
     quiet = 0
     for t in range(max_ticks):
         CLOCK.now_ms = t
@@ -157,6 +158,11 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], brs=False, m
         for m in to_py:
             py.inbox.append(m)
         to_py = []
+        if unconfirmed:  # libcan's last frame went out on the bus during the previous tick
+            r = peer.cmd(f"CONFIRM {t}")
+            if r != "OK":
+                return timeline, f"libcan rejected the confirmation at t={t}: {r}"
+            unconfirmed = False
         r = peer.cmd(f"POLL {t}")
         if r.startswith("ERR"):
             return timeline, f"libcan poll error at t={t}: {r}"
@@ -168,6 +174,7 @@ def run(peer, direction, data, bs, stmin, pad, dl=8, mode=MODES[0], brs=False, m
                                           is_fd=fd_flag == "1", extended_id=mode.ext,
                                           bitrate_switch=brs_flag == "1"))
             timeline.append((t, "C", raw, flags(fd_flag == "1", brs_flag == "1")))
+            unconfirmed = confirm
         py.layer.process()
         for m in py.out:
             raw = bytes(m.data)
@@ -270,24 +277,30 @@ def main():
                 edges += [rng.randint(8, 4095), 4097]
             combos += [(n, bs, stmin, pad, dl, mode) for n, bs, stmin, pad in
                        itertools.product(sorted(set(edges)), [0, 3], [0, 0xF1], [False, True])]
-    combos = [c + (False,) for c in combos]
+    combos = [c + (False, False) for c in combos]
     # CAN FD bit-rate switch on every frame of both sides: normal and extended addressing, short and long frames
     for mode in (MODES[0], MODES[1]):
         for dl in (12, 64):
             brs_lengths = [1, 9, dl - 2, dl - 1, dl + 5, 200, 4096]
-            combos += [(n, bs, 0, pad, dl, mode, True) for n, bs, pad in
+            combos += [(n, bs, 0, pad, dl, mode, True, False) for n, bs, pad in
                        itertools.product(sorted(set(brs_lengths)), [0, 3], [False, True])]
+    # transmit confirmation on libcan's side (one tick after each frame): same frames, same flow rules
+    for mode in (MODES[0], MODES[3]):
+        for dl in (8, 64):
+            conf_lengths = [1, 7, 8, 62, 63, 64, 300, 4095, 4096]
+            combos += [(n, bs, stmin, False, dl, mode, False, True) for n, bs, stmin in
+                       itertools.product(conf_lengths, [0, 1, 3], [0, 5])]
 
     peer = Peer(args.peer)
     bad, frames_compared, runs = [], 0, 0
     try:
-        for n, bs, stmin, pad, dl, mode, brs in combos:
+        for n, bs, stmin, pad, dl, mode, brs, confirm in combos:
             data = bytes(rng.getrandbits(8) for _ in range(n))
-            tag = f"{mode.name} len={n} bs={bs} stmin={stmin:#x} pad={int(pad)} dl={dl} brs={int(brs)}"
+            tag = f"{mode.name} len={n} bs={bs} stmin={stmin:#x} pad={int(pad)} dl={dl} brs={int(brs)} confirm={int(confirm)}"
             res = {}
             for direction in ("c_to_py", "py_to_c"):
                 runs += 1
-                timeline, err = run(peer, direction, data, bs, stmin, pad, dl, mode, brs)
+                timeline, err = run(peer, direction, data, bs, stmin, pad, dl, mode, brs, confirm)
                 if err is None:
                     timeline, err = strip_address(timeline, mode)
                 if err is None:
