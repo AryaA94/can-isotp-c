@@ -90,6 +90,24 @@ A  20 21 m5 m6                CF  to node 0x20, sequence number 1, last 2 bytes
 The library does not build ids: the 29-bit id layouts usually paired with these schemes (for example
 `0x18CE<target><source>` for mixed addressing) are set by the caller in `tx_id` and `rx_id`.
 
+### Transmit confirmation (N_As, N_Ar)
+
+By default a frame counts as sent the moment `isotp_poll()` hands it out. On a real controller it may wait in a
+mailbox, lose arbitration again and again, or never leave (bus-off). With `cfg.tx_confirm` the caller reports each
+frame that really went out with `isotp_tx_confirm()`, typically from the driver's transmit-complete interrupt:
+
+- the link has at most one frame in flight: `isotp_poll()` hands out nothing more until the last one is confirmed;
+- N_As (`cfg.n_as_ms`, data frames) and N_Ar (`cfg.n_ar_ms`, flow control frames) limit the wait; when one runs out,
+  `isotp_poll()` aborts the send (`TIMEOUT_AS`) or the reception (`TIMEOUT_AR`), and a late confirmation gets
+  `NOT_PENDING`;
+- the timers that follow a frame start at its confirmation: N_Bs after a first frame or the last frame of a block,
+  STmin before the next consecutive frame, N_Cr after our flow control;
+- a single frame keeps `isotp_tx_busy()` true until it is confirmed.
+
+`python-can-isotp` has no such timers, so they are checked by the unit tests (exact timeout ticks, timers that
+start at the confirmation, a frame that is never confirmed on the simulated bus) and by fuzzing. The cross-check
+only shows that switching confirmation on changes neither the frames nor the flow-control behaviour.
+
 ## The state machines
 
 The sending side and the receiving side of a link are independent, so one link can send and receive at the
@@ -162,8 +180,8 @@ frames the two libraries produce for the same message must be byte-identical (pa
   it. The simulation has no bit timing, so the faster data phase is not modelled. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
   parser and the log reader are classic CAN only.
 - Functional (one-to-many) addressing is not treated specially: a link talks to one peer.
-- The N_As / N_Ar timers (confirmation that a frame was really put on the bus): the simulation has no bus
-  that can fail to transmit.
+- The N_As / N_Ar timers were checked only on the simulated bus, where a confirmation can be delayed or never
+  given; no real CAN controller or driver was used, and no independent implementation was compared.
 - STmin of 100 to 900 microseconds is rounded up to 1 ms, because time is in whole milliseconds.
 - Not tested on real hardware, a Linux `vcan` interface (the machine used for development has no `AF_CAN`
   support in its kernel), or a commercial diagnostic tool. The only independent reference used is the
