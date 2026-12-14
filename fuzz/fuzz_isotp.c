@@ -60,7 +60,8 @@ static void check_state(const isotp_link_t *l)
 {
     CHECK((unsigned)l->tx_state <= (unsigned)ISOTP_TX_SEND_CF);
     CHECK((unsigned)l->rx_state <= (unsigned)ISOTP_RX_COMPLETE);
-    CHECK(isotp_tx_busy(l) == (l->tx_state != ISOTP_TX_IDLE));
+    CHECK(l->in_flight <= 2U && (l->cfg.tx_confirm || l->in_flight == 0U));
+    CHECK(isotp_tx_busy(l) == (l->tx_state != ISOTP_TX_IDLE || l->in_flight == 1U));
     CHECK(isotp_rx_ready(l) == (l->rx_state == ISOTP_RX_COMPLETE));
     CHECK(l->rx_cap >= 1U && l->rx_cap <= FUZZ_MAX);
     CHECK(l->rx_len <= l->rx_cap);
@@ -153,7 +154,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.stmin           = rd8(&r);
     cfg.n_bs_ms         = 1U + rd8(&r); /* short timers so timeouts are reachable */
     cfg.n_cr_ms         = 1U + rd8(&r);
-    cfg.wft_max         = rd8(&r) & 0x0FU;
+    const uint8_t wft   = rd8(&r);
+    cfg.wft_max         = wft & 0x0FU;
+    cfg.tx_confirm      = (wft & 0x10U) != 0U; /* transmit confirmation, with short N_As / N_Ar */
+    cfg.n_as_ms         = 1U + ((wft >> 5) & 7U) * 10U;
+    cfg.n_ar_ms         = 1U + ((wft >> 5) & 3U) * 20U;
     cfg.pad_byte        = rd8(&r);
     const uint16_t cap  = (uint16_t)(rd16(&r) % (FUZZ_MAX + 1U));
 
@@ -171,7 +176,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     uint32_t now = rd8(&r) == 0U ? 0xFFFFFFF0U : 0U; /* sometimes start right before the wrap */
     for (unsigned step = 0; step < 400U && r.left > 0U; step++) {
-        const uint8_t op = rd8(&r) % 7U;
+        const uint8_t op = rd8(&r) % 8U;
         switch (op) {
         case 0: { /* receive a frame */
             can_frame_t f;
@@ -210,8 +215,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             can_frame_t f;
             memset(&f, 0, sizeof f);
             bool have = true;
+            const uint8_t        busy_before = link.in_flight;
             const isotp_status_t st = isotp_poll(&link, now, &f, &have);
             if (st == ISOTP_OK && have) {
+                CHECK(busy_before == 0U); /* never a second frame while one is unconfirmed */
                 check_tx_frame(&link, &f);
             } else {
                 CHECK(!have);
@@ -252,6 +259,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 CHECK(st == UDS_OK && isotp_tx_busy(&link));
                 CHECK(ecu_resp[0] == 0x62U || ecu_resp[0] == 0x7FU);
             }
+            break;
+        }
+        case 7: { /* the driver reports the last frame sent */
+            const uint8_t        before = link.in_flight;
+            const isotp_status_t st     = isotp_tx_confirm(&link, now);
+            CHECK(before == 0U ? st == ISOTP_ERR_NOT_PENDING : st == ISOTP_OK);
+            CHECK(link.in_flight == 0U);
             break;
         }
         case 5: /* small time step */

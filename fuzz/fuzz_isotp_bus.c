@@ -98,9 +98,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ca.brs = ca.tx_dl > 8U && (data[3] & 0x40U) != 0U;
     cb.brs = cb.tx_dl > 8U && (data[3] & 0x80U) != 0U;
     ca.n_bs_ms = cb.n_bs_ms = 300U; /* short, so lost frames end quickly */
+    /* transmit confirmation on both nodes, from data[5] bit 5: each frame confirmed 1..4 ms after it was handed
+     * out (the bus fault plan can still drop it after that) */
+    if ((data[5] & 0x20U) != 0U) {
+        ca.tx_confirm = cb.tx_confirm = true;
+        ca.n_as_ms = cb.n_as_ms = ca.n_ar_ms = cb.n_ar_ms = 300U;
+    }
     ca.n_cr_ms = cb.n_cr_ms = 300U;
 
     CHECK(sim_init(&bus, &ca, rxa, sizeof rxa, &cb, rxb, sizeof rxb) == ISOTP_OK);
+    bus.confirm_delay[0] = bus.confirm_delay[1] = data[5] & 3U;
     plan_t plan = {data + 6, size - 6U, 0};
     bus.filter     = fault_filter;
     bus.filter_ctx = &plan;
@@ -111,7 +118,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     /* Bound: a fault can turn the advertised STmin into anything up to 127 ms (a flipped FC byte), so the
      * worst case is every CF of the longest message (5000 bytes / 6 per CF with an address byte = 834 CFs)
-     * at 127 ms, about 106 s,
+     * at 127 ms (+ up to 3 ms waiting for each confirmation), about 109 s,
      * plus 300 ms timers. 150 s leaves margin; a livelock would still never go quiet. */
 #define QUIET_BOUND_MS 150000U
     const uint32_t used = sim_run_until_quiet(&bus, QUIET_BOUND_MS);
