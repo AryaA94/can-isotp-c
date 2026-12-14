@@ -100,16 +100,23 @@ static void bus_tick(isotp_link_t *a, isotp_link_t *b, uint32_t t)
     bool        have = false;
     if (isotp_poll(a, t, &fr, &have) == ISOTP_OK && have) {
         (void)isotp_on_frame(b, &fr, t);
+        if (a->cfg.tx_confirm) {
+            (void)isotp_tx_confirm(a, t); /* the "driver" reports the frame sent */
+        }
     }
     have = false;
     if (isotp_poll(b, t, &fr, &have) == ISOTP_OK && have) {
         (void)isotp_on_frame(a, &fr, t);
+        if (b->cfg.tx_confirm) {
+            (void)isotp_tx_confirm(b, t);
+        }
     }
 }
 
 /* One 100-byte message from link A to link B, A sending frames of dl_a bytes, B frames of dl_b;
- * with `addressed`, extended addressing (A is node 0x10, B node 0x20, one shared CAN id). */
-static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b, bool addressed)
+ * with `addressed`, extended addressing (A is node 0x10, B node 0x20, one shared CAN id);
+ * with `confirm`, both links wait for a transmit confirmation after every frame. */
+static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b, bool addressed, bool confirm)
 {
     isotp_config_t ca, cb;
     isotp_link_t   a, b;
@@ -119,6 +126,7 @@ static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b, bool a
     cb.stmin = 1U;
     ca.tx_dl = dl_a;
     cb.tx_dl = dl_b;
+    ca.tx_confirm = cb.tx_confirm = confirm;
     if (addressed) {
         ca.addressing = cb.addressing = ISOTP_ADDR_EXTENDED;
         ca.rx_id = 0x7E0U; /* both directions on 0x7E0, told apart by the address byte */
@@ -154,10 +162,11 @@ static void isotp_roundtrip(const char *what, uint8_t dl_a, uint8_t dl_b, bool a
 
 static void test_isotp(void)
 {
-    isotp_roundtrip("isotp, classic CAN frames (8 bytes)", 8U, 8U, false);
-    isotp_roundtrip("isotp, CAN FD frames (64 bytes)", 64U, 64U, false);
-    isotp_roundtrip("isotp, CAN FD sender (24 bytes), classic receiver", 24U, 8U, false);
-    isotp_roundtrip("isotp, extended addressing, one shared CAN id (8 bytes)", 8U, 8U, true);
+    isotp_roundtrip("isotp, classic CAN frames (8 bytes)", 8U, 8U, false, false);
+    isotp_roundtrip("isotp, CAN FD frames (64 bytes)", 64U, 64U, false, false);
+    isotp_roundtrip("isotp, CAN FD sender (24 bytes), classic receiver", 24U, 8U, false, false);
+    isotp_roundtrip("isotp, extended addressing, one shared CAN id (8 bytes)", 8U, 8U, true, false);
+    isotp_roundtrip("isotp, transmit confirmation after every frame (8 bytes)", 8U, 8U, false, true);
 }
 
 /* ---- 3. UDS ------------------------------------------------------------------------- */
