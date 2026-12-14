@@ -8,7 +8,7 @@ Five libFuzzer targets in `fuzz/`, built with clang and AddressSanitizer + UBSan
 | `fuzz_signal` | raw bytes copied into every field of a `can_signal_t` and `can_frame_t` (NaN, infinities, out-of-enum byte orders, `dlc > 8`, huge doubles) | failed calls never modify the frame or output; `get_raw(set_raw(x)) == x`; writing the old raw value back restores the frame; `validate` and `bit_positions` agree; positions are distinct and below 64 |
 | `fuzz_dbc` | arbitrary bytes as DBC text | every accepted signal is valid and decodes on a frame of its message's dlc; failure leaves the database empty; no leaks (LeakSanitizer) |
 | `fuzz_log` | arbitrary bytes as one log line | accepted frames are valid; strings are terminated and within bounds |
-| `fuzz_isotp` | a link configuration (including the frame size, classic or CAN FD, and normal, extended or mixed addressing), then up to 400 random operations: receive a random frame (bad PCI, wrong id, `dlc` 0..69 with and without the CAN FD flag, mostly legal lengths, mostly our address byte when addressed), poll, send (lengths 0..8192, so first frames with the 32-bit length escape occur), receive with a random buffer size, run the UDS ECU, move the clock (including across the 32-bit wrap) | the link's counters stay consistent (`rx_off <= rx_len <= rx_cap`, offsets inside lengths); `tx_busy`/`rx_ready` agree with the state; with transmit confirmation, never a second frame while one is unconfirmed and `isotp_tx_confirm` succeeds exactly when a frame is waiting; every transmitted frame is well formed (id, our address byte first when addressed, the bit-rate-switch flag exactly when configured, a legal length for its kind, the CAN FD flag matches the configured frame size, PCI fields fit the frame, padding rules followed); a failed `isotp_receive` consumes nothing; send errors come in the documented order; the ECU's reply starts with `0x62` or `0x7F` |
+| `fuzz_isotp` | a link configuration (including the frame size, classic or CAN FD, and normal, extended or mixed addressing), then up to 400 random operations: receive a random frame (bad PCI, wrong id, `dlc` 0..69 with and without the CAN FD flag, mostly legal lengths, mostly our address byte when addressed), poll, send (lengths 0..8192, so first frames with the 32-bit length escape occur), receive with a random buffer size, run the UDS ECU, move the clock (including across the 32-bit wrap) | the link's counters stay consistent (`rx_off <= rx_len <= rx_cap`, offsets inside lengths); `tx_busy`/`rx_ready` agree with the state; functional sends and reads follow their documented errors and lengths, frames go to the functional id only for a functional message; with transmit confirmation, never a second frame while one is unconfirmed and `isotp_tx_confirm` succeeds exactly when a frame is waiting; every transmitted frame is well formed (id, our address byte first when addressed, the bit-rate-switch flag exactly when configured, a legal length for its kind, the CAN FD flag matches the configured frame size, PCI fields fit the frame, padding rules followed); a failed `isotp_receive` consumes nothing; send errors come in the documented order; the ECU's reply starts with `0x62` or `0x7F` |
 | `fuzz_isotp_bus` | two links on the loopback bus; input picks message length (1..5000, so above 4095 the 32-bit length escape is used), block size, STmin, padding, direction, each node's frame size (classic or CAN FD), the addressing mode (normal, extended or mixed) and a per-frame fault plan (drop a frame, flip a bit of the first byte, flip a payload byte) | the bus always goes idle within a bound; with no fault injected the message arrives intact with no error on either side; with faults a delivered message is never longer than `max(sent length, 7)` |
 
 ## Reproduce
@@ -37,8 +37,8 @@ Ubuntu 24.04, clang 18.1.3 (libFuzzer), started from the committed `seeds/` with
 | `fuzz_signal` | 5,000,000 | 98 | 236 | 0 |
 | `fuzz_dbc` | 5,000,000 | 210 | 1065 | 0 (after the harness fix below) |
 | `fuzz_log` | 5,000,000 | 67 | 181 | 0 |
-| `fuzz_isotp` | 5,000,000 | 296 | 1772 | 0 |
-| `fuzz_isotp_bus` | 5,000,000 | 214 | 1064 | 0 (after the harness fix below) |
+| `fuzz_isotp` | 5,000,000 | 354 | 2178 | 0 |
+| `fuzz_isotp_bus` | 5,000,000 | 225 | 1108 | 0 (after the harness fix below) |
 
 All five targets were run again after CAN FD support was added to ISO-TP (the frame type grew from 16 to 72 bytes
 and the ISO-TP targets now pick a frame size, send CAN FD frames of every legal length, and flag or length
@@ -50,7 +50,10 @@ again after the harness fix under Findings. Both ISO-TP rows were run again afte
 were added (the harnesses now pick an addressing mode), and once more after the CAN FD bit-rate-switch flag was
 added (both now also pick it and check every sent frame carries it exactly when configured), and again after
 transmit confirmation was added (`fuzz_isotp` can switch it on, with short N_As/N_Ar, and calls
-`isotp_tx_confirm` at random; `fuzz_isotp_bus` can confirm every frame 1 to 4 ms after it is handed out).
+`isotp_tx_confirm` at random; `fuzz_isotp_bus` can confirm every frame 1 to 4 ms after it is handed out), and once more after functional
+addressing was added (`fuzz_isotp` can switch on functional send and receive ids, feeds frames on the
+functional id, and sends and reads functional messages; the `fuzz_isotp_bus` row was rerun with the same
+harness, since the library changed underneath it).
 
 ## Findings
 

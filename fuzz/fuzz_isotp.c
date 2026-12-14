@@ -60,6 +60,7 @@ static void check_state(const isotp_link_t *l)
 {
     CHECK((unsigned)l->tx_state <= (unsigned)ISOTP_TX_SEND_CF);
     CHECK((unsigned)l->rx_state <= (unsigned)ISOTP_RX_COMPLETE);
+    CHECK(l->func_len <= ISOTP_FUNC_MAX);
     CHECK(l->in_flight <= 2U && (l->cfg.tx_confirm || l->in_flight == 0U));
     CHECK(isotp_tx_busy(l) == (l->tx_state != ISOTP_TX_IDLE || l->in_flight == 1U));
     CHECK(isotp_rx_ready(l) == (l->rx_state == ISOTP_RX_COMPLETE));
@@ -86,7 +87,8 @@ static unsigned sf_cap(unsigned dl, unsigned a)
 
 static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
 {
-    CHECK(f->id == l->cfg.tx_id);
+    /* physical id, or the functional id for the single frame of a functional message */
+    CHECK(f->id == l->cfg.tx_id || (l->cfg.func_tx && l->tx_func && f->id == l->cfg.func_tx_id));
     CHECK(f->extended == l->cfg.extended);
     const unsigned dl = l->cfg.tx_dl;
     CHECK(f->dlc >= 1U && f->dlc <= dl);
@@ -161,6 +163,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.n_ar_ms         = 1U + ((wft >> 5) & 3U) * 20U;
     cfg.pad_byte        = rd8(&r);
     const uint16_t cap  = (uint16_t)(rd16(&r) % (FUZZ_MAX + 1U));
+    const uint8_t  fsel = rd8(&r); /* functional addressing (refused with extended / mixed addressing) */
+    cfg.func_tx         = (fsel & 1U) != 0U;
+    cfg.func_rx         = (fsel & 2U) != 0U;
+    cfg.func_tx_id      = cfg.extended ? 0x18DB00F1U : 0x7DFU;
+    cfg.func_rx_id      = (fsel & 4U) != 0U ? cfg.rx_id : (cfg.extended ? 0x18DBF100U : 0x7DFU);
 
     isotp_link_t link;
     if (isotp_init(&link, &cfg, rxbuf, cap) != ISOTP_OK) {
@@ -176,13 +183,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     uint32_t now = rd8(&r) == 0U ? 0xFFFFFFF0U : 0U; /* sometimes start right before the wrap */
     for (unsigned step = 0; step < 400U && r.left > 0U; step++) {
-        const uint8_t op = rd8(&r) % 8U;
+        const uint8_t op = rd8(&r) % 9U;
         switch (op) {
         case 0: { /* receive a frame */
             can_frame_t f;
             memset(&f, 0, sizeof f);
             const uint8_t sel = rd8(&r);
             f.id              = (sel & 1U) ? link.cfg.rx_id : (uint32_t)rd8(&r);
+            if ((sel & 0x20U) != 0U) {
+                f.id = link.cfg.func_rx_id; /* the functional id (or garbage if not configured) */
+            }
             f.extended        = ((sel & 2U) != 0U) ? !link.cfg.extended : link.cfg.extended;
             if ((sel & 4U) != 0U) {
                 f.extended = link.cfg.extended; /* mostly the right format */
@@ -258,6 +268,35 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             if (handled) {
                 CHECK(st == UDS_OK && isotp_tx_busy(&link));
                 CHECK(ecu_resp[0] == 0x62U || ecu_resp[0] == 0x7FU);
+            }
+            break;
+        }
+        case 8: { /* functional: send one, or read one */
+            if ((rd8(&r) & 1U) != 0U) {
+                const uint8_t        len  = rd8(&r);
+                const bool           was  = isotp_tx_busy(&link);
+                const isotp_status_t st   = isotp_send_functional(&link, sendbuf, len, now);
+                const unsigned       smax = link.cfg.tx_dl == 8U ? 7U : link.cfg.tx_dl - 2U;
+                if (!link.cfg.func_tx) {
+                    CHECK(st == ISOTP_ERR_INVALID_CONFIG);
+                } else if (len == 0U || len > smax) {
+                    CHECK(st == ISOTP_ERR_INVALID_LENGTH);
+                } else {
+                    CHECK(st == (was ? ISOTP_ERR_BUSY : ISOTP_OK));
+                }
+            } else {
+                const bool           was = isotp_func_rx_ready(&link);
+                const uint8_t        before = link.func_len;
+                uint32_t             n   = 0;
+                const uint32_t       cap_out = rd8(&r) % 70U;
+                const isotp_status_t st  = isotp_receive_functional(&link, outbuf, cap_out, &n);
+                if (!was) {
+                    CHECK(st == ISOTP_ERR_NO_MESSAGE);
+                } else if (cap_out < before) {
+                    CHECK(st == ISOTP_ERR_INVALID_LENGTH && isotp_func_rx_ready(&link)); /* stays queued */
+                } else {
+                    CHECK(st == ISOTP_OK && n == before && n >= 1U && !isotp_func_rx_ready(&link));
+                }
             }
             break;
         }
