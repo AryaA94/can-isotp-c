@@ -100,7 +100,10 @@ static void check_tx_frame(const isotp_link_t *l, const can_frame_t *f)
     }
     const unsigned a = l->cfg.addressing == ISOTP_ADDR_NORMAL ? 0U : 1U;
     if (a == 1U) {
-        CHECK(f->dlc >= 2U && f->data[0] == l->cfg.tx_addr); /* every frame carries our address byte */
+        /* every frame carries our address byte (extended: a functional message its functional address) */
+        const bool func_ext = l->tx_func && l->cfg.addressing == ISOTP_ADDR_EXTENDED && f->id == l->cfg.func_tx_id &&
+                              (f->data[1] >> 4) == 0U;
+        CHECK(f->dlc >= 2U && f->data[0] == (func_ext ? l->cfg.func_tx_addr : l->cfg.tx_addr));
     }
     const uint8_t *d    = &f->data[a];
     const unsigned n_in = f->dlc - a; /* ISO-TP bytes after the address byte */
@@ -168,6 +171,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     cfg.func_rx         = (fsel & 2U) != 0U;
     cfg.func_tx_id      = cfg.extended ? 0x18DB00F1U : 0x7DFU;
     cfg.func_rx_id      = (fsel & 4U) != 0U ? cfg.rx_id : (cfg.extended ? 0x18DBF100U : 0x7DFU);
+    cfg.func_tx_addr    = (fsel & 8U) != 0U ? 0xFFU : cfg.tx_addr; /* extended: sometimes our own byte */
+    cfg.func_rx_addr    = (fsel & 16U) != 0U ? 0xFFU : cfg.rx_addr;
 
     isotp_link_t link;
     if (isotp_init(&link, &cfg, rxbuf, cap) != ISOTP_OK) {
@@ -190,7 +195,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             memset(&f, 0, sizeof f);
             const uint8_t sel = rd8(&r);
             f.id              = (sel & 1U) ? link.cfg.rx_id : (uint32_t)rd8(&r);
-            if ((sel & 0x20U) != 0U) {
+            const bool to_func = (sel & 0x20U) != 0U;
+            if (to_func) {
                 f.id = link.cfg.func_rx_id; /* the functional id (or garbage if not configured) */
             }
             f.extended        = ((sel & 2U) != 0U) ? !link.cfg.extended : link.cfg.extended;
@@ -214,7 +220,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             f.brs = (sel & 0x10U) != 0U; /* also on classic frames, which makes them invalid */
             if (link.cfg.addressing != ISOTP_ADDR_NORMAL && (sel & 8U) == 0U) {
-                f.data[0] = link.cfg.rx_addr; /* mostly addressed to us */
+                /* mostly addressed to us (or functionally, in extended addressing) */
+                f.data[0] = (to_func && link.cfg.addressing == ISOTP_ADDR_EXTENDED) ? link.cfg.func_rx_addr
+                                                                                      : link.cfg.rx_addr;
             }
             const can_frame_t before = f;
             (void)isotp_on_frame(&link, &f, now);
@@ -276,7 +284,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 const uint8_t        len  = rd8(&r);
                 const bool           was  = isotp_tx_busy(&link);
                 const isotp_status_t st   = isotp_send_functional(&link, sendbuf, len, now);
-                const unsigned       smax = link.cfg.tx_dl == 8U ? 7U : link.cfg.tx_dl - 2U;
+                const unsigned       a    = link.cfg.addressing == ISOTP_ADDR_NORMAL ? 0U : 1U;
+                const unsigned       smax = (link.cfg.tx_dl == 8U ? 7U : link.cfg.tx_dl - 2U) - a;
                 if (!link.cfg.func_tx) {
                     CHECK(st == ISOTP_ERR_INVALID_CONFIG);
                 } else if (len == 0U || len > smax) {

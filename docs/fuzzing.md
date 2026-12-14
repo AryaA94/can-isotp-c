@@ -37,8 +37,8 @@ Ubuntu 24.04, clang 18.1.3 (libFuzzer), started from the committed `seeds/` with
 | `fuzz_signal` | 5,000,000 | 98 | 236 | 0 |
 | `fuzz_dbc` | 5,000,000 | 210 | 1065 | 0 (after the harness fix below) |
 | `fuzz_log` | 5,000,000 | 67 | 181 | 0 |
-| `fuzz_isotp` | 5,000,000 | 354 | 2178 | 0 |
-| `fuzz_isotp_bus` | 5,000,000 | 225 | 1108 | 0 (after the harness fix below) |
+| `fuzz_isotp` | 5,000,000 | 353 | 2233 | 0 |
+| `fuzz_isotp_bus` | 5,000,000 | 228 | 1124 | 0 (after the harness fix below) |
 
 All five targets were run again after CAN FD support was added to ISO-TP (the frame type grew from 16 to 72 bytes
 and the ISO-TP targets now pick a frame size, send CAN FD frames of every legal length, and flag or length
@@ -53,7 +53,9 @@ transmit confirmation was added (`fuzz_isotp` can switch it on, with short N_As/
 `isotp_tx_confirm` at random; `fuzz_isotp_bus` can confirm every frame 1 to 4 ms after it is handed out), and once more after functional
 addressing was added (`fuzz_isotp` can switch on functional send and receive ids, feeds frames on the
 functional id, and sends and reads functional messages; the `fuzz_isotp_bus` row was rerun with the same
-harness, since the library changed underneath it).
+harness, since the library changed underneath it). The two ISO-TP rows were run once more after functional addressing was
+allowed with extended and mixed addressing (`fuzz_isotp` now also sets functional addresses and checks the
+address byte of every sent frame).
 
 ## Findings
 
