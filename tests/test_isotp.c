@@ -1111,9 +1111,8 @@ static void test_fd_received_consecutive_frame_size_rules(void)
     OK(isotp_on_frame(&L, &f, 0));
     d[0] = 0x21; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 1));
     d[0] = 0x22; f = mkfd(32, d); OK(isotp_on_frame(&L, &f, 2));
-    d[0] = 0x23; f = mkfd(8, d);
-    f.fd = false;
-    f.dlc = 8; /* 1 + 8 data bytes needed (100 - 30 - 62 = 8): 8 is too short */
+    d[0] = 0x23; f = mkfd(8, d); /* an 8-byte CAN FD frame */
+    /* 1 + 8 data bytes needed (100 - 30 - 62 = 8): 8 is too short */
     TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 3));
 }
 
@@ -1769,6 +1768,169 @@ static void test_flow_control_and_consecutive_frames_are_not_delayed(void)
     }
 }
 
+/* ---------------------------------------------------------------- functional addressing, format separation */
+static void test_functional_config_rules(void)
+{
+    isotp_link_t l;
+    cb.func_rx    = true;
+    cb.func_rx_id = 0x7E0U; /* same as the physical rx id: ambiguous */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.func_rx_id = 0x800U; /* not an 11-bit id */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.func_rx_id = 0x7DFU;
+    OK(isotp_init(&l, &cb, lbuf, 10));
+    cb.func_tx    = true;
+    cb.func_tx_id = 0x800U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.func_tx_id = 0x7E8U; /* the physical tx id may double as the functional one */
+    OK(isotp_init(&l, &cb, lbuf, 10));
+    cb.addressing = ISOTP_ADDR_MIXED;
+    cb.tx_addr = cb.rx_addr = 0x99U;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10)); /* normal addressing only */
+}
+
+/* Functional sends are single frames on func_tx_id; longer messages are refused. */
+static void test_functional_send_single_frames_only(void)
+{
+    link_init();
+    fill(msg, 62, 1);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_send_functional(&L, msg, 2, 0)); /* not enabled */
+    cb.func_tx    = true;
+    cb.func_tx_id = 0x7DFU;
+    link_init();
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_send_functional(&L, NULL, 2, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_send_functional(NULL, msg, 2, 0));
+    uint32_t n = 0;
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive_functional(NULL, got, 1, &n));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive_functional(&L, NULL, 1, &n));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_receive_functional(&L, got, 1, NULL));
+    TEST_ASSERT_FALSE(isotp_func_rx_ready(NULL));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send_functional(&L, msg, 0, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send_functional(&L, msg, 8, 0));
+    OK(isotp_send_functional(&L, msg, 7, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_BUSY, isotp_send_functional(&L, msg, 7, 0));
+    bool have = false;
+    const can_frame_t f = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX32(0x7DF, f.id);
+    TEST_ASSERT_EQUAL_HEX8(0x07, f.data[0]);
+    TEST_ASSERT_EQUAL_MEMORY(msg, &f.data[1], 7);
+    OK(isotp_send(&L, msg, 3, 1)); /* the next physical message goes back to tx_id */
+    TEST_ASSERT_EQUAL_HEX32(0x7E8, poll_frame(1, &have).id);
+
+    cb.tx_dl = 64U; /* CAN FD: up to 62 bytes */
+    link_init();
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_send_functional(&L, msg, 63, 0));
+    OK(isotp_send_functional(&L, msg, 62, 0));
+    const can_frame_t g = poll_frame(0, &have);
+    TEST_ASSERT_EQUAL_HEX32(0x7DF, g.id);
+    TEST_ASSERT_EQUAL_UINT8(64, g.dlc);
+    TEST_ASSERT_EQUAL_HEX8(0x00, g.data[0]);
+    TEST_ASSERT_EQUAL_HEX8(62, g.data[1]);
+}
+
+static can_frame_t func_frame(uint8_t dlc, const uint8_t *d)
+{
+    can_frame_t f = mkf(0x7DF, dlc, d);
+    return f;
+}
+
+/* A functional request arriving in the middle of a physical download is delivered separately, and the
+ * download goes on. Only single frames exist on the functional id. */
+static void test_functional_request_during_a_physical_transfer(void)
+{
+    cb.func_rx    = true;
+    cb.func_rx_id = 0x7DFU;
+    link_init();
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6}; /* physical, 20 bytes */
+    feed(8, ff, ISOTP_OK);
+    const uint8_t tp[3] = {0x02, 0x3E, 0x80}; /* functional "tester present" */
+    can_frame_t   f     = func_frame(3, tp);
+    OK(isotp_on_frame(&L, &f, 1));
+    TEST_ASSERT_TRUE(isotp_func_rx_ready(&L));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_RECEIVING, L.rx_state); /* the download is untouched */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_RX_OVERRUN, isotp_on_frame(&L, &f, 1)); /* not read yet */
+    uint32_t n = 0;
+    uint8_t  small[1];
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_LENGTH, isotp_receive_functional(&L, small, 1, &n));
+    OK(isotp_receive_functional(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(2, n);
+    TEST_ASSERT_EQUAL_HEX8(0x3E, got[0]);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NO_MESSAGE, isotp_receive_functional(&L, got, sizeof got, &n));
+
+    const uint8_t fff[8] = {0x10, 0x20, 1, 2, 3, 4, 5, 6}; /* a functional FF: ignored */
+    f = func_frame(8, fff);
+    OK(isotp_on_frame(&L, &f, 2));
+    const uint8_t bad[2] = {0x05, 0x01}; /* functional SF announcing 5 bytes in a 2-byte frame */
+    f = func_frame(2, bad);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 2));
+    f = func_frame(0, bad);
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_FRAME, isotp_on_frame(&L, &f, 2));
+    TEST_ASSERT_FALSE(isotp_func_rx_ready(&L));
+
+    const uint8_t cf1[8] = {0x21, 7, 8, 9, 10, 11, 12, 13}, cf2[8] = {0x22, 14, 15, 16, 17, 18, 19, 20};
+    feed(8, cf1, ISOTP_OK);
+    feed(8, cf2, ISOTP_OK);
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(20, n);
+    TEST_ASSERT_EQUAL_UINT8(20, got[19]);
+}
+
+/* Tester and ECU on the simulated bus: functional request one way, physical answer the other. */
+static void test_functional_request_on_the_bus(void)
+{
+    ca.func_tx    = true;
+    ca.func_tx_id = 0x7DFU;
+    cb.func_rx    = true;
+    cb.func_rx_id = 0x7DFU;
+    start();
+    const uint8_t req[2] = {0x3E, 0x00};
+    OK(isotp_send_functional(&bus.node[0], req, 2, bus.now));
+    sim_run_until_quiet(&bus, 100U);
+    TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
+    TEST_ASSERT_TRUE(isotp_func_rx_ready(&bus.node[1]));
+    TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));
+    transfer_ok(1, 100, 9); /* the physical channel works as before */
+}
+
+/* While a CAN FD message is arriving, classic frames neither end it nor join it (and the other way round). */
+static void test_classic_and_fd_frames_do_not_mix_in_one_message(void)
+{
+    uint8_t d[64] = {0x10, 100};
+    link_init();
+    can_frame_t f = mkfd(32, d); /* CAN FD first frame, 100 bytes */
+    OK(isotp_on_frame(&L, &f, 0));
+    const uint8_t sf[4] = {0x03, 1, 2, 3};
+    feed(4, sf, ISOTP_OK);                    /* classic SF: ignored, does not replace the message */
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    feed(8, ff, ISOTP_OK);                    /* classic FF: ignored */
+    const uint8_t cf[8] = {0x21, 9, 9, 9, 9, 9, 9, 9};
+    feed(8, cf, ISOTP_OK);                    /* classic CF with the right SN: ignored, not joined */
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_RECEIVING, L.rx_state);
+    for (uint8_t i = 1; i <= 3; i++) {
+        memset(d, 0x40 + i, sizeof d);
+        d[0] = (uint8_t)(0x20 + i);
+        f    = mkfd(32, d);
+        OK(isotp_on_frame(&L, &f, i));
+    }
+    uint32_t n = 0;
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(100, n);
+    TEST_ASSERT_EQUAL_UINT8(0x41, got[30]); /* first CF data, not the classic CF's 9s */
+
+    /* the other way round: a classic message is not ended by a CAN FD single frame */
+    link_init();
+    feed(8, ff, ISOTP_OK);
+    d[0] = 0x05;
+    f    = mkfd(8, d);
+    OK(isotp_on_frame(&L, &f, 1));
+    TEST_ASSERT_EQUAL_INT(ISOTP_RX_RECEIVING, L.rx_state);
+    /* with nothing in progress, either format is accepted as before */
+    link_init();
+    OK(isotp_on_frame(&L, &f, 1));
+    TEST_ASSERT_TRUE(isotp_rx_ready(&L));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1851,5 +2013,10 @@ int main(void)
     RUN_TEST(test_tx_confirm_lost_frame_on_the_bus);
     RUN_TEST(test_full_duplex_both_nodes_send_at_once);
     RUN_TEST(test_flow_control_and_consecutive_frames_are_not_delayed);
+    RUN_TEST(test_functional_config_rules);
+    RUN_TEST(test_functional_send_single_frames_only);
+    RUN_TEST(test_functional_request_during_a_physical_transfer);
+    RUN_TEST(test_functional_request_on_the_bus);
+    RUN_TEST(test_classic_and_fd_frames_do_not_mix_in_one_message);
     return UNITY_END();
 }

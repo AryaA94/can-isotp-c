@@ -111,7 +111,8 @@ static void make_frame(const isotp_link_t *l, can_frame_t *f, const uint8_t *hdr
         }
     }
     memset(f, 0, sizeof *f);
-    f->id       = l->cfg.tx_id;
+    /* only the functional message's own frame goes to func_tx_id; flow control always answers physically */
+    f->id       = (l->tx_func && (hdr[0] >> 4) != PCI_FC) ? l->cfg.func_tx_id : l->cfg.tx_id;
     f->extended = l->cfg.extended;
     f->fd       = l->cfg.tx_dl > CAN_MAX_DLC;
     f->brs      = f->fd && l->cfg.brs;
@@ -161,6 +162,14 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
         (cfg->addressing == ISOTP_ADDR_MIXED && cfg->tx_addr != cfg->rx_addr)) {
         return ISOTP_ERR_INVALID_CONFIG;
     }
+    /* functional addressing: normal addressing only; a functional id the physical one cannot shadow */
+    if ((cfg->func_tx || cfg->func_rx) && cfg->addressing != ISOTP_ADDR_NORMAL) {
+        return ISOTP_ERR_INVALID_CONFIG;
+    }
+    if ((cfg->func_tx && cfg->func_tx_id > max_id) ||
+        (cfg->func_rx && (cfg->func_rx_id > max_id || cfg->func_rx_id == cfg->rx_id))) {
+        return ISOTP_ERR_INVALID_CONFIG;
+    }
     if (cfg->tx_id > max_id || cfg->rx_id > max_id || (cfg->tx_id == cfg->rx_id && !shared_id_ok) ||
         !stmin_valid(cfg->stmin) || cfg->n_bs_ms == 0U || cfg->n_bs_ms > 0x7FFFFFFFU ||
         cfg->n_cr_ms == 0U || cfg->n_cr_ms > 0x7FFFFFFFU || rx_cap == 0U ||
@@ -183,6 +192,11 @@ bool isotp_tx_busy(const isotp_link_t *link)
     return link != NULL && (link->tx_state != ISOTP_TX_IDLE || link->in_flight == IN_FLIGHT_DATA);
 }
 
+bool isotp_func_rx_ready(const isotp_link_t *link)
+{
+    return link != NULL && link->func_ready;
+}
+
 bool isotp_rx_ready(const isotp_link_t *link)
 {
     return link != NULL && link->rx_state == ISOTP_RX_COMPLETE;
@@ -202,6 +216,7 @@ isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len,
     if (isotp_tx_busy(link)) {
         return ISOTP_ERR_BUSY;
     }
+    link->tx_func  = false;
     link->tx_data  = data;
     link->tx_len   = len;
     link->tx_off   = 0U;
@@ -209,6 +224,29 @@ isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len,
     link->tx_wft   = 0U;
     link->tx_state = (len <= sf_capacity(link->cfg.tx_dl, addr_len(&link->cfg))) ? ISOTP_TX_SEND_SF
                                                                                  : ISOTP_TX_SEND_FF;
+    return ISOTP_OK;
+}
+
+isotp_status_t isotp_send_functional(isotp_link_t *link, const uint8_t *data, uint32_t len, uint32_t now_ms)
+{
+    (void)now_ms;
+    if (link == NULL || data == NULL) {
+        return ISOTP_ERR_NULL_ARG;
+    }
+    if (!link->cfg.func_tx) {
+        return ISOTP_ERR_INVALID_CONFIG;
+    }
+    if (len == 0U || len > sf_capacity(link->cfg.tx_dl, 0U)) {
+        return ISOTP_ERR_INVALID_LENGTH; /* functional messages are single frames only */
+    }
+    if (isotp_tx_busy(link)) {
+        return ISOTP_ERR_BUSY;
+    }
+    link->tx_func  = true;
+    link->tx_data  = data;
+    link->tx_len   = len;
+    link->tx_off   = 0U;
+    link->tx_state = ISOTP_TX_SEND_SF;
     return ISOTP_OK;
 }
 
@@ -373,7 +411,9 @@ isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms)
  *   n  = how many there are (frame length minus the address byte, always >= 1)
  *   dl = the whole frame's length, which decides classic vs CAN FD rules */
 
-static isotp_status_t rx_single_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl)
+/* Check a single frame's header; on success *len and *off give the payload. */
+static isotp_status_t parse_single_frame(const uint8_t *d, uint8_t n, uint8_t dl, uint8_t *len_out,
+                                         uint8_t *off_out)
 {
     const uint8_t nibble = d[0] & 0x0FU;
     uint8_t       len;
@@ -390,6 +430,19 @@ static isotp_status_t rx_single_frame(isotp_link_t *l, const uint8_t *d, uint8_t
         if (dl <= CAN_MAX_DLC || len == 0U || len > (uint8_t)(n - 2U)) {
             return ISOTP_ERR_INVALID_FRAME;
         }
+    }
+    *len_out = len;
+    *off_out = off;
+    return ISOTP_OK;
+}
+
+static isotp_status_t rx_single_frame(isotp_link_t *l, const uint8_t *d, uint8_t n, uint8_t dl)
+{
+    uint8_t              len = 0U;
+    uint8_t              off = 0U;
+    const isotp_status_t st  = parse_single_frame(d, n, dl, &len, &off);
+    if (st != ISOTP_OK) {
+        return st;
     }
     if (l->rx_state == ISOTP_RX_COMPLETE) {
         return ISOTP_ERR_RX_OVERRUN; /* consumer has not read the last message */
@@ -517,6 +570,30 @@ static isotp_status_t tx_flow_control(isotp_link_t *l, const uint8_t *d, uint8_t
     }
 }
 
+/* A frame on the functional id: only single frames exist there, and they have their own buffer. */
+static isotp_status_t rx_functional(isotp_link_t *l, const can_frame_t *f)
+{
+    if (f->dlc == 0U) {
+        return ISOTP_ERR_INVALID_FRAME;
+    }
+    if ((f->data[0] >> 4) != PCI_SF) {
+        return ISOTP_OK; /* multi-frame functional messages do not exist: ignored */
+    }
+    uint8_t              len = 0U;
+    uint8_t              off = 0U;
+    const isotp_status_t st  = parse_single_frame(f->data, f->dlc, f->dlc, &len, &off);
+    if (st != ISOTP_OK) {
+        return st;
+    }
+    if (l->func_ready) {
+        return ISOTP_ERR_RX_OVERRUN; /* the previous functional message was not read */
+    }
+    memcpy(l->func_buf, &f->data[off], len); /* len <= 62 = sizeof func_buf (64-byte frame, 2-byte header) */
+    l->func_len   = len;
+    l->func_ready = true;
+    return ISOTP_OK;
+}
+
 isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms)
 {
     if (link == NULL || frame == NULL) {
@@ -525,7 +602,13 @@ isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint
     if (can_frame_validate(frame) != CAN_OK) {
         return ISOTP_ERR_INVALID_FRAME;
     }
-    if (frame->id != link->cfg.rx_id || frame->extended != link->cfg.extended) {
+    if (frame->extended != link->cfg.extended) {
+        return ISOTP_OK; /* not addressed to this link */
+    }
+    if (link->cfg.func_rx && frame->id == link->cfg.func_rx_id) {
+        return rx_functional(link, frame);
+    }
+    if (frame->id != link->cfg.rx_id) {
         return ISOTP_OK; /* not addressed to this link */
     }
     const uint8_t a = addr_len(&link->cfg);
@@ -535,11 +618,19 @@ isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint
     if (frame->dlc <= a) {
         return ISOTP_ERR_INVALID_FRAME; /* no PCI byte */
     }
-    const uint8_t *d = &frame->data[a];
-    const uint8_t  n = (uint8_t)(frame->dlc - a);
-    switch ((uint8_t)(d[0] >> 4)) {
+    const uint8_t *d   = &frame->data[a];
+    const uint8_t  n   = (uint8_t)(frame->dlc - a);
+    const uint8_t  pci = (uint8_t)(d[0] >> 4);
+    if (link->rx_state == ISOTP_RX_RECEIVING && pci != PCI_FC && frame->fd != link->rx_fd) {
+        return ISOTP_OK; /* other format: neither ends the message being received nor joins it */
+    }
+    switch (pci) {
     case PCI_SF: return rx_single_frame(link, d, n, frame->dlc);
-    case PCI_FF: return rx_first_frame(link, d, n, frame->dlc, now_ms);
+    case PCI_FF: {
+        const isotp_status_t st = rx_first_frame(link, d, n, frame->dlc, now_ms);
+        link->rx_fd             = frame->fd;
+        return st;
+    }
     case PCI_CF: return rx_consecutive_frame(link, d, n, frame->dlc, now_ms);
     case PCI_FC: return tx_flow_control(link, d, n, now_ms);
     default:     return ISOTP_ERR_INVALID_FRAME;
@@ -560,5 +651,22 @@ isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint32_t out_cap,
     memcpy(out, link->rx_buf, link->rx_len);
     *len           = link->rx_len;
     link->rx_state = ISOTP_RX_IDLE;
+    return ISOTP_OK;
+}
+
+isotp_status_t isotp_receive_functional(isotp_link_t *link, uint8_t *out, uint32_t out_cap, uint32_t *len)
+{
+    if (link == NULL || out == NULL || len == NULL) {
+        return ISOTP_ERR_NULL_ARG;
+    }
+    if (!link->func_ready) {
+        return ISOTP_ERR_NO_MESSAGE;
+    }
+    if (out_cap < link->func_len) {
+        return ISOTP_ERR_INVALID_LENGTH; /* message stays queued */
+    }
+    memcpy(out, link->func_buf, link->func_len);
+    *len             = link->func_len;
+    link->func_ready = false;
     return ISOTP_OK;
 }

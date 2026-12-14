@@ -33,6 +33,7 @@ extern "C" {
 #define ISOTP_FF_DL_12BIT_MAX 4095U /**< largest length the 12-bit first-frame field holds; longer uses the escape */
 #define ISOTP_SF_MAX_DATA 7U    /**< largest single-frame payload on classic CAN */
 #define ISOTP_DL_CLASSIC 8U     /**< cfg.tx_dl for classic CAN frames (the default) */
+#define ISOTP_FUNC_MAX 62U      /**< largest functional request: one single frame of 64 bytes */
 
 typedef enum {
     ISOTP_OK = 0,
@@ -84,6 +85,12 @@ typedef struct {
     isotp_addressing_t addressing; /**< NORMAL (default), EXTENDED or MIXED */
     uint8_t  tx_addr;     /**< EXTENDED: target address we write in byte 0; MIXED: address extension */
     uint8_t  rx_addr;     /**< byte 0 a received frame must carry (EXTENDED: our own address) */
+    /* Functional (one-to-many) addressing, NORMAL addressing only. Functional messages are single
+     * frames; they have their own receive buffer, so they never disturb a physical transfer. */
+    bool     func_tx;     /**< allow isotp_send_functional(), sent on func_tx_id */
+    uint32_t func_tx_id;  /**< e.g. 0x7DF, or 0x18DB<target><source> */
+    bool     func_rx;     /**< accept functional single frames on func_rx_id (must differ from rx_id) */
+    uint32_t func_rx_id;
 } isotp_config_t;
 
 typedef enum { ISOTP_TX_IDLE = 0, ISOTP_TX_SEND_SF, ISOTP_TX_SEND_FF, ISOTP_TX_WAIT_FC,
@@ -108,6 +115,11 @@ typedef struct {
     uint8_t          fc_status;
     uint8_t          in_flight;        /**< with tx_confirm: 0 none, 1 data frame, 2 flow control frame */
     uint32_t         confirm_deadline; /**< N_As or N_Ar deadline of the frame in flight */
+    bool             tx_func;          /**< the message being sent is functional (func_tx_id) */
+    bool             rx_fd;            /**< CAN FD flag of the first frame of the message being received */
+    bool             func_ready;       /**< a functional message is waiting to be read */
+    uint8_t          func_len;
+    uint8_t          func_buf[ISOTP_FUNC_MAX];
 } isotp_link_t;
 
 const char *isotp_strerror(isotp_status_t status);
@@ -128,7 +140,8 @@ isotp_status_t isotp_send(isotp_link_t *link, const uint8_t *data, uint32_t len,
 
 /**
  * Feed one received CAN frame. Frames for other ids, or (EXTENDED / MIXED) with another address
- * byte, are ignored (returns ISOTP_OK).
+ * byte, are ignored (returns ISOTP_OK). While a message is being received, frames of the other
+ * format (classic vs CAN FD) are ignored too: they neither end that message nor join it.
  * Protocol violations abort the affected transfer and return the matching error.
  */
 isotp_status_t isotp_on_frame(isotp_link_t *link, const can_frame_t *frame, uint32_t now_ms);
@@ -151,6 +164,19 @@ isotp_status_t isotp_receive(isotp_link_t *link, uint8_t *out, uint32_t out_cap,
  * TIMEOUT_AS / TIMEOUT_AR and a late confirmation gets NOT_PENDING. Errors: NULL_ARG, NOT_PENDING.
  */
 isotp_status_t isotp_tx_confirm(isotp_link_t *link, uint32_t now_ms);
+
+/**
+ * Send a functional (one-to-many) request on cfg.func_tx_id. Only a message that fits one single
+ * frame is allowed (7 bytes on classic CAN, up to 62 on CAN FD). Errors: NULL_ARG, INVALID_CONFIG
+ * (func_tx off), INVALID_LENGTH, BUSY. The data is not copied (as isotp_send).
+ */
+isotp_status_t isotp_send_functional(isotp_link_t *link, const uint8_t *data, uint32_t len, uint32_t now_ms);
+
+/** Copy a received functional message into `out` (as isotp_receive, for the functional buffer). */
+isotp_status_t isotp_receive_functional(isotp_link_t *link, uint8_t *out, uint32_t out_cap, uint32_t *len);
+
+/** True if a functional message is waiting to be read. */
+bool isotp_func_rx_ready(const isotp_link_t *link);
 
 /** True while a message is being sent (with tx_confirm: until its last frame is confirmed). */
 bool isotp_tx_busy(const isotp_link_t *link);
