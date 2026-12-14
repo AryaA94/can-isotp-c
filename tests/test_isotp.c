@@ -1702,6 +1702,73 @@ static void test_tx_confirm_lost_frame_on_the_bus(void)
     TEST_ASSERT_FALSE(isotp_rx_ready(&bus.node[1]));
 }
 
+/* ---------------------------------------------------------------- full duplex, N_Br / N_Cs */
+/* One link sends and receives at the same time: both nodes send a long message, starting on the same tick
+ * or one of them starting while it is already receiving. */
+static void test_full_duplex_both_nodes_send_at_once(void)
+{
+    static uint8_t m0[3000], m1[3000], g[3000];
+    const uint8_t  dls[2] = {8, 64}, bss[2] = {0, 3};
+    for (unsigned k = 0; k < 4; k++) {
+        setUp();
+        ca.tx_dl = cb.tx_dl = dls[k & 1U];
+        ca.block_size = cb.block_size = bss[k >> 1];
+        ca.stmin = cb.stmin = (uint8_t)(k >> 1);
+        start();
+        fill(m0, sizeof m0, 1);
+        fill(m1, sizeof m1, 2);
+        OK(isotp_send(&bus.node[0], m0, sizeof m0, bus.now));
+        if (k >= 2U) { /* the other node starts its own send in the middle of receiving */
+            sim_run(&bus, 10U);
+            TEST_ASSERT_EQUAL_INT(ISOTP_RX_RECEIVING, bus.node[1].rx_state);
+        }
+        OK(isotp_send(&bus.node[1], m1, sizeof m1, bus.now));
+        sim_run_until_quiet(&bus, 20000U);
+        TEST_ASSERT_EQUAL_UINT(0, bus.n_err[0] + bus.n_err[1]);
+        /* each node sent data frames AND flow control frames: both directions really overlapped */
+        TEST_ASSERT_TRUE(sim_count(&bus, 0, PCI_FC) >= 1U && sim_count(&bus, 1, PCI_FC) >= 1U);
+        uint32_t n = 0;
+        OK(isotp_receive(&bus.node[1], g, sizeof g, &n));
+        TEST_ASSERT_EQUAL_UINT32(sizeof m0, n);
+        TEST_ASSERT_EQUAL_MEMORY(m0, g, sizeof m0);
+        OK(isotp_receive(&bus.node[0], g, sizeof g, &n));
+        TEST_ASSERT_EQUAL_UINT32(sizeof m1, n);
+        TEST_ASSERT_EQUAL_MEMORY(m1, g, sizeof m1);
+    }
+}
+
+/* N_Br: the receiver's flow control goes out on the first poll after the first frame (or after the last
+ * frame of a block). N_Cs: the sender's next CF goes out on the first poll its STmin allows. */
+static void test_flow_control_and_consecutive_frames_are_not_delayed(void)
+{
+    bool have = false;
+    link_init(); /* L receives */
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    feed(8, ff, ISOTP_OK);
+    const can_frame_t fc = poll_frame(0, &have);
+    TEST_ASSERT_TRUE(have);
+    TEST_ASSERT_EQUAL_HEX8(0x30, fc.data[0]);
+
+    link_init(); /* L sends 30 bytes: FF + 4 CFs, peer asks for STmin 5 ms */
+    fill(msg, 30, 7);
+    OK(isotp_send(&L, msg, 30, 0));
+    (void)poll_frame(0, &have);
+    const uint8_t cts[3] = {0x30, 0, 5};
+    feed(3, cts, ISOTP_OK);
+    uint32_t t_cf[4], n_cf = 0;
+    for (uint32_t t = 0; t < 100U && n_cf < 4U; t++) {
+        (void)poll_frame(t, &have);
+        if (have) {
+            t_cf[n_cf++] = t;
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(4, n_cf);
+    TEST_ASSERT_EQUAL_UINT32(0, t_cf[0]); /* right away */
+    for (unsigned i = 1; i < 4; i++) {
+        TEST_ASSERT_EQUAL_UINT32(t_cf[i - 1] + 5U, t_cf[i]); /* exactly STmin apart, no extra delay */
+    }
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1782,5 +1849,7 @@ int main(void)
     RUN_TEST(test_tx_confirm_n_ar_timeout);
     RUN_TEST(test_tx_confirm_timers_start_at_confirmation);
     RUN_TEST(test_tx_confirm_lost_frame_on_the_bus);
+    RUN_TEST(test_full_duplex_both_nodes_send_at_once);
+    RUN_TEST(test_flow_control_and_consecutive_frames_are_not_delayed);
     return UNITY_END();
 }
