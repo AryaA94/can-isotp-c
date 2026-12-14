@@ -187,6 +187,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     check_state(&link);
 
     uint32_t now = rd8(&r) == 0U ? 0xFFFFFFF0U : 0U; /* sometimes start right before the wrap */
+    const bool us_clock = (rd8(&r) & 1U) != 0U; /* half the runs use the microsecond functions */
+    uint32_t   sub_us   = 0U;                    /* microseconds within the current millisecond */
     for (unsigned step = 0; step < 400U && r.left > 0U; step++) {
         const uint8_t op = rd8(&r) % 9U;
         switch (op) {
@@ -226,7 +228,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             const can_frame_t before = f;
             const bool           was_rx = (link.rx_state == ISOTP_RX_RECEIVING);
-            const isotp_status_t rst    = isotp_on_frame(&link, &f, now);
+            const isotp_status_t rst    = us_clock ? isotp_on_frame_us(&link, &f, (uint64_t)now * 1000U + sub_us)
+                                                           : isotp_on_frame(&link, &f, now);
             CHECK(memcmp(&f, &before, sizeof f) == 0); /* the frame is input only */
             if (rst == ISOTP_ERR_UNEXP_PDU) {
                 /* only a new message can replace a reception, and the new one is then accepted */
@@ -239,7 +242,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             memset(&f, 0, sizeof f);
             bool have = true;
             const uint8_t        busy_before = link.in_flight;
-            const isotp_status_t st = isotp_poll(&link, now, &f, &have);
+            const isotp_status_t st = us_clock ? isotp_poll_us(&link, (uint64_t)now * 1000U + sub_us, &f, &have)
+                                                       : isotp_poll(&link, now, &f, &have);
             if (st == ISOTP_OK && have) {
                 CHECK(busy_before == 0U); /* never a second frame while one is unconfirmed */
                 check_tx_frame(&link, &f);
@@ -316,13 +320,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 7: { /* the driver reports the last frame sent */
             const uint8_t        before = link.in_flight;
-            const isotp_status_t st     = isotp_tx_confirm(&link, now);
+            const isotp_status_t st     = us_clock ? isotp_tx_confirm_us(&link, (uint64_t)now * 1000U + sub_us)
+                                                         : isotp_tx_confirm(&link, now);
             CHECK(before == 0U ? st == ISOTP_ERR_NOT_PENDING : st == ISOTP_OK);
             CHECK(link.in_flight == 0U);
             break;
         }
         case 5: /* small time step */
             now += rd8(&r);
+            sub_us = (sub_us + rd8(&r) * 4U) % 1000U;
             break;
         default: /* large time step, may cross the 32-bit wrap */
             now += (uint32_t)rd16(&r) * 257U;

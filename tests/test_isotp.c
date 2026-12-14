@@ -579,6 +579,75 @@ static void test_unexpected_pdu_not_reported_for_stray_frames(void)
     feed(8, cf, ISOTP_OK); /* a CF in sequence is no replacement */
 }
 
+/* Microsecond clock: STmin 0xF1..0xF9 is honoured exactly; the ms functions still round it up to 1 ms. */
+static uint64_t first_cf_at_us;
+static uint32_t cfs_by_us(uint8_t stmin, bool us_clock, uint64_t step_us, uint64_t until_us, uint64_t *first_gap)
+{
+    uint32_t cfs = 0;
+    uint64_t last = 0;
+    bool     have = false;
+    can_frame_t f;
+    const uint8_t fc[3] = {0x30, 0, stmin};
+    const can_frame_t fcf = mkf(0x7E0, 3, fc);
+    link_init();
+    fill(msg, 40, 1);
+    OK(isotp_send(&L, msg, 40, 0));
+    OK(us_clock ? isotp_poll_us(&L, 0, &f, &have) : isotp_poll(&L, 0, &f, &have)); /* FF */
+    OK(us_clock ? isotp_on_frame_us(&L, &fcf, 0) : isotp_on_frame(&L, &fcf, 0));
+    *first_gap = 0;
+    for (uint64_t t = 0; t <= until_us; t += step_us) {
+        OK(us_clock ? isotp_poll_us(&L, t, &f, &have) : isotp_poll(&L, (uint32_t)(t / 1000U), &f, &have));
+        if (have) {
+            if (cfs == 0U) {
+                first_cf_at_us = t;
+            }
+            if (cfs == 1U) {
+                *first_gap = t - last;
+            }
+            cfs++;
+            last = t;
+        }
+    }
+    return cfs;
+}
+
+static void test_microsecond_clock_honours_exact_stmin(void)
+{
+    uint64_t gap = 0;
+    for (uint8_t raw = 0xF1; raw <= 0xF9; raw++) {
+        const uint64_t want = (uint64_t)(raw - 0xF0U) * 100U;
+        (void)cfs_by_us(raw, true, 50U, 5000U, &gap);
+        TEST_ASSERT_EQUAL_UINT64(want, gap); /* exactly 100..900 us after the previous CF */
+        TEST_ASSERT_EQUAL_UINT64(0U, first_cf_at_us); /* the first CF of a block goes out at once */
+    }
+    (void)cfs_by_us(0x05, true, 100U, 40000U, &gap);
+    TEST_ASSERT_EQUAL_UINT64(5000U, gap); /* whole milliseconds are exact too */
+    /* the ms functions: 100 us is rounded up to 1 ms, as documented */
+    (void)cfs_by_us(0xF1, false, 100U, 40000U, &gap);
+    TEST_ASSERT_EQUAL_UINT64(1000U, gap);
+    /* reserved values mean 127 ms on both clocks */
+    (void)cfs_by_us(0x80, true, 1000U, 500000U, &gap);
+    TEST_ASSERT_EQUAL_UINT64(127000U, gap);
+}
+
+static void test_microsecond_clock_runs_the_millisecond_timers(void)
+{
+    can_frame_t f;
+    bool        have = false;
+    link_init();
+    fill(msg, 40, 1);
+    OK(isotp_send(&L, msg, 40, 0));
+    OK(isotp_poll_us(&L, 5000U, &f, &have)); /* FF at 5 ms, N_Bs starts */
+    TEST_ASSERT_TRUE(have);
+    OK(isotp_poll_us(&L, 5000U + (uint64_t)L.cfg.n_bs_ms * 1000U - 1U, &f, &have));
+    TEST_ASSERT_FALSE(have); /* one microsecond early: no timeout yet (ms resolution) */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_TIMEOUT_BS, isotp_poll_us(&L, 5000U + (uint64_t)L.cfg.n_bs_ms * 1000U, &f, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_poll_us(NULL, 0, &f, &have));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_on_frame_us(NULL, &f, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NULL_ARG, isotp_tx_confirm_us(NULL, 0));
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_NOT_PENDING, isotp_tx_confirm_us(&L, 0));
+}
+
 static void test_single_frame_interrupts_multi_frame_reception(void)
 {
     link_init();
@@ -2120,6 +2189,8 @@ int main(void)
     RUN_TEST(test_cf_with_dlc_too_short_aborts);
     RUN_TEST(test_unexpected_pdu_reported_when_new_message_replaces_reception);
     RUN_TEST(test_unexpected_pdu_not_reported_for_stray_frames);
+    RUN_TEST(test_microsecond_clock_honours_exact_stmin);
+    RUN_TEST(test_microsecond_clock_runs_the_millisecond_timers);
     RUN_TEST(test_single_frame_interrupts_multi_frame_reception);
     RUN_TEST(test_message_overrun_is_reported_and_old_message_kept);
     RUN_TEST(test_single_frame_larger_than_receive_buffer_is_refused);
