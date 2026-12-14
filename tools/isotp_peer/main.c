@@ -14,6 +14,9 @@
  *        (fd defaults to 1 when the data is longer than 8 bytes, else 0; the frame's id is
  *         29-bit when the link was set up with ext_id 1)
  *   POLL <now_ms>    -> FRAME <id hex> <hex data> <fd 0|1> <brs 0|1> | NONE | ERR <name>
+ *   FUNC <tx_id hex or -> <rx_id hex or ->   (after INIT: functional ids, - = off) -> OK | ERR <name>
+ *   SENDF <hex payload>                     (functional single frame)           -> OK | ERR <name>
+ *   RECVF                                                                   -> MSG <hex> | NONE
  *   CONFIRM <now_ms>                                                        -> OK | ERR <name>
  *   RECV                                                                    -> MSG <hex> | NONE
  *   STATE                                          -> TX <0|1> RX <0|1>
@@ -31,6 +34,8 @@
 static isotp_link_t link_state;
 static uint8_t      rx_storage[PEER_MAX_MESSAGE], tx_storage[PEER_MAX_MESSAGE], out_storage[PEER_MAX_MESSAGE];
 static bool         ready;
+static isotp_config_t last_cfg; /* kept so FUNC can re-initialise with functional ids added */
+static uint32_t       last_cap;
 
 static int hexval(char c)
 {
@@ -119,6 +124,8 @@ int main(void)
                     cfg.brs         = brs != 0UL;
                     cfg.tx_confirm  = conf != 0UL;
                     st = isotp_init(&link_state, &cfg, rx_storage, (uint32_t)cap);
+                    last_cfg = cfg;
+                    last_cap = (uint32_t)cap;
                 }
                 ready = st == ISOTP_OK;
                 reply_status(st);
@@ -166,6 +173,38 @@ int main(void)
                 } else {
                     puts("NONE");
                 }
+            }
+        } else if (strcmp(cmd, "FUNC") == 0 && nt == 3) {
+            unsigned long fid_tx = 0UL, fid_rx = 0UL;
+            const bool    tx_on = strcmp(tok[1], "-") != 0, rx_on = strcmp(tok[2], "-") != 0;
+            if ((tx_on && parse_num(tok[1], 16, 0x1FFFFFFFUL, &fid_tx)) ||
+                (rx_on && parse_num(tok[2], 16, 0x1FFFFFFFUL, &fid_rx))) {
+                puts("ERR usage");
+            } else {
+                isotp_config_t cfg = last_cfg;
+                cfg.func_tx        = tx_on;
+                cfg.func_tx_id     = (uint32_t)fid_tx;
+                cfg.func_rx        = rx_on;
+                cfg.func_rx_id     = (uint32_t)fid_rx;
+                const isotp_status_t st = isotp_init(&link_state, &cfg, rx_storage, last_cap);
+                ready = st == ISOTP_OK;
+                reply_status(st);
+            }
+        } else if (strcmp(cmd, "SENDF") == 0 && nt == 2) {
+            const int n = parse_hex(tok[1], tx_storage, sizeof tx_storage);
+            if (n < 0) {
+                puts("ERR usage");
+            } else {
+                reply_status(isotp_send_functional(&link_state, tx_storage, (uint32_t)n, 0));
+            }
+        } else if (strcmp(cmd, "RECVF") == 0 && nt == 1) {
+            uint32_t n = 0;
+            if (isotp_receive_functional(&link_state, out_storage, sizeof out_storage, &n) == ISOTP_OK) {
+                fputs("MSG ", stdout);
+                print_hex(out_storage, n);
+                putchar('\n');
+            } else {
+                puts("NONE");
             }
         } else if (strcmp(cmd, "CONFIRM") == 0 && nt == 2) {
             unsigned long now;
