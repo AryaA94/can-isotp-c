@@ -176,19 +176,19 @@ Everything below is printed by `scripts/results.sh` (run it to reproduce) on the
 under *Environment*, except the Cortex-M figures, which come from `scripts/cortexm_report.sh`.
 Test data is synthetic.
 
-**Unit tests (Unity):** 159 test functions in 9 suites, all passing; 26 CTest entries in total,
+**Unit tests (Unity):** 163 test functions in 9 suites, all passing; 26 CTest entries in total,
 all passing.
 
 | suite | functions | covers |
 |---|---|---|
 | `test_intel` | 14 | Intel decode/encode, signed, factor/offset, byte-crossing, 1-bit and 64-bit signals, all 2,080 valid layouts round-trip |
 | `test_motorola` | 11 | Motorola decode/encode, wrap rule, layout validity (2,080 valid / 2,016 invalid of 4,096), all layouts round-trip |
-| `test_errors` | 18 | every error code, NaN/inf/huge values, "frame unchanged on error", exhaustive definition sweep, classic and CAN FD frame validation, signal functions refuse CAN FD frames |
+| `test_errors` | 19 | every error code, NaN/inf/huge values, "frame unchanged on error", exhaustive definition sweep, classic and CAN FD frame validation (bit-rate switch only on CAN FD frames), signal functions refuse CAN FD frames |
 | `test_layout` | 4 | `can_signal_bit_positions()` |
 | `test_dbc` | 10 | DBC subset parser, syntax and semantic errors with line numbers, Vector's independent-signals pseudo-message, float/double signals rejected |
 | `test_log` | 6 | log line parser, malformed lines, field length limits |
 | `test_status` | 8 | status strings (every code of all three modules is distinct and non-empty), frame size, CAN FD length helpers checked over all 256 byte values |
-| `test_isotp` | 67 | ISO-TP on a loopback bus and on a bare link: every length 1..300 and sampled lengths up to 4095, the 32-bit length escape (exact first-frame bytes at 4095/4096, transfers up to 20,000 bytes at every frame size, mixed frame sizes, overflow), block sizes, STmin, sequence-number wrap, timeouts, lost frames, wait/overflow flow control, malformed frames, 400 random transfers; for CAN FD: capacities and header layout of every frame size, rounding and padding, every length for every frame size, peers with different frame sizes, malformed CAN FD frames, 400 random transfers with random settings; extended and mixed addressing: configuration rules, exact frame bytes, single-frame edges on CAN FD, every length 1..300 plus escape lengths in both modes, two links sharing one CAN id, frames with another address byte ignored even mid-message |
+| `test_isotp` | 70 | ISO-TP on a loopback bus and on a bare link: every length 1..300 and sampled lengths up to 4095, the 32-bit length escape (exact first-frame bytes at 4095/4096, transfers up to 20,000 bytes at every frame size, mixed frame sizes, overflow), block sizes, STmin, sequence-number wrap, timeouts, lost frames, wait/overflow flow control, malformed frames, 400 random transfers; for CAN FD: capacities and header layout of every frame size, rounding and padding, every length for every frame size, peers with different frame sizes, malformed CAN FD frames, 400 random transfers with random settings; extended and mixed addressing: configuration rules, exact frame bytes, single-frame edges on CAN FD, every length 1..300 plus escape lengths in both modes, two links sharing one CAN id, frames with another address byte ignored even mid-message; CAN FD bit-rate switch: configuration rule, set on every frame both ways (flow control included), a BRS sender talking to a classic peer |
 | `test_uds` | 21 | UDS 0x22 reply bytes written out by hand, each negative response code, 5,000 random requests, end-to-end over ISO-TP including a 4,095-byte reply |
 
 **libcan vs cantools on generated vectors** (`scripts/gen_vectors.py --seed 1`, 63,192 vectors):
@@ -249,11 +249,14 @@ sizes x 2 STmin values x padding on/off, plus the escape lengths (2,160 combinat
 addressing, in `python-can-isotp`'s four modes `Extended_11bits`, `Extended_29bits`, `Mixed_11bits` and
 `Mixed_29bits`: for 8-, 12- and 64-byte frames, the lengths where the frame layout changes with one address byte,
 a random length and lengths 4,095 to 4,097, x 2 block sizes x 2 STmin values x padding on/off (1,184 combinations).
-Every frame must start with its sender's address byte; the rest is compared as above:
+CAN FD bit-rate switch (`bitrate_switch` in `python-can-isotp`): 12- and 64-byte frames, normal and extended
+addressing, 7 lengths x 2 block sizes x padding on/off, with BRS on both sides (112 combinations); every
+frame, flow control included, must carry the CAN FD and BRS flags. Every frame must start with its sender's
+address byte (extended / mixed); the rest is compared as above:
 
 ```
-python-can-isotp 2.0.7; combinations: 4088; transfers run: 8176
-data frames compared byte-for-byte: 393488
+python-can-isotp 2.0.7; combinations: 4200; transfers run: 8400
+data frames compared byte-for-byte: 397468
 mismatches: 0
 ```
 
@@ -288,10 +291,10 @@ QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
 
 == libcan objects (-Os, Cortex-M4 Thumb-2): text = code + read-only data; data/bss = static RAM
    text	   data	    bss	    dec	    hex	filename
-   1645	      0	      0	   1645	    66d	libcan/src/can.c.obj
-   2166	      0	      0	   2166	    876	libcan/src/isotp.c.obj
+   1651	      0	      0	   1651	    673	libcan/src/can.c.obj
+   2196	      0	      0	   2196	    894	libcan/src/isotp.c.obj
     809	      0	      0	    809	    329	libcan/src/uds.c.obj
-   4620	      0	      0	   4620	   120c	(TOTALS)
+   4656	      0	      0	   4656	   1230	(TOTALS)
 
 == largest single stack frames in libcan (-fstack-usage; per function, NOT a worst-case call chain)
   can_signal_validate          168 bytes
@@ -300,17 +303,17 @@ QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)
 
 == linked self-test image (libcan + program + soft-float/libm/libc pulled in by the linker)
    text	   data	    bss	    dec	    hex	filename
-  10152	     80	   9616	  19848	   4d88	build-arm/selftest.elf
+  10096	     80	   9616	  19792	   4d50	build-arm/selftest.elf
    (bss includes the stack the linker script reserves, about 8 KiB, plus the test's static buffers)
 
 == where the linked image's code and read-only data comes from
-  libcan_arm.a                                 3776 bytes
-  program (self-test, startup, semihosting)    2767 bytes
+  libcan_arm.a                                 3812 bytes
+  program (self-test, startup, semihosting)    2679 bytes
   libgcc.a                                     2388 bytes
   libm.a                                        632 bytes
   libc_nano.a                                   576 bytes
-  padding and merged-string remainder            13 bytes
-  total (.text)                               10152 bytes
+  padding and merged-string remainder             9 bytes
+  total (.text)                               10096 bytes
 ```
 
 What this shows: the library keeps **no static RAM** (data and bss are 0;
@@ -327,23 +330,23 @@ runs (unit tests, the Python cross-checks that drive the C tools, the ISO-TP and
 == line coverage, libcan/src (tests + tools + cross-checks all run; only libcan is measured)
 File                                         Lines     Exec  Cover   Missing
 libcan/src/can.c                               170      166    97%   151,178,201,247
-libcan/src/isotp.c                             319      319   100%
+libcan/src/isotp.c                             320      320   100%
 libcan/src/uds.c                               105       98    93%   117-118,144-145,151,155-156
-TOTAL                                          594      583    98%
+TOTAL                                          595      584    98%
 == branch coverage
 File                                      Branches    Taken  Cover   Missing
-libcan/src/can.c                               146      141    96%   150,177,200,246
-libcan/src/isotp.c                             239      238    99%   403
+libcan/src/can.c                               150      145    96%   150,177,200,246
+libcan/src/isotp.c                             247      246    99%   404
 libcan/src/uds.c                                82       78    95%   116,143,150,154
-TOTAL                                          467      457    97%
+TOTAL                                          479      469    97%
 ```
 
-Line coverage is 583 of 594 lines (98%) and branch coverage 457 of 467 (97%, as gcovr prints it); `isotp.c` has every line covered.
+Line coverage is 584 of 595 lines (98%) and branch coverage 469 of 479 (97%, as gcovr prints it); `isotp.c` has every line covered.
 The 11 uncovered lines are defensive guards that, reading the code, cannot be reached through the public API:
 re-checks after validation already passed (`can.c` 151, 178, 201, 247), and failure paths in `uds.c`
 (117-118, 144-145, 151, 155-156) for calls that cannot fail at that point because the request buffer size and
 link state were checked just before. The 10 uncovered branches are on those same lines, plus the
-`rx_off + take > rx_cap` guard at `isotp.c` 403 (the first frame already guaranteed the message fits). I did not add tests that break those invariants just to
+`rx_off + take > rx_cap` guard at `isotp.c` 404 (the first frame already guaranteed the message fits). I did not add tests that break those invariants just to
 touch the lines. Coverage shows which code the tests run, not that the assertions are good; the cross-checks, injected-fault
 checks and fuzzing above address that. CI fails if line or branch coverage drops below 95%.
 
@@ -362,7 +365,7 @@ Commands, coverage numbers and the fault-injection check are in [docs/fuzzing.md
 **Core library constraints** (`scripts/check_core_constraints.py`): the compiled objects of `can.c`,
 `isotp.c` and `uds.c` reference no allocation function (their only external symbols are `ldexp`, `rint`,
 `memcpy`, `memset` and the compiler's `__stack_chk_fail`) and GCC's call graph of the 48 functions, merged
-across the three files, has no cycles. Line counts: `can.c` 303, `isotp.c` 502, `uds.c` 164
+across the three files, has no cycles. Line counts: `can.c` 303, `isotp.c` 503, `uds.c` 164
 (`scripts/results.sh` prints them).
 
 ### Bugs found and fixed
@@ -462,8 +465,9 @@ Screenshots of the running app (all data is synthetic):
   fuzz-smoke, Cortex-M4 (build + QEMU self-test), opendbc (downloads the pinned files) and coverage jobs using the same commands as above; check the repository's Actions tab for current status.
 - **ISO-TP scope.** Classic CAN and CAN FD frame sizes (8, 12, 16, 20, 24, 32, 48, 64 bytes), normal, extended
   and mixed addressing, messages of 1 byte up to the size of the receive buffer (above 4,095 bytes the first
-  frame uses the 32-bit length escape; tested up to 20,000 bytes). Not implemented: the CAN FD bit-rate-switch flag (the
-  simulation has no bit timing), the N_As/N_Ar timers. Extended and mixed addressing were checked against
+  frame uses the 32-bit length escape; tested up to 20,000 bytes). The CAN FD bit-rate-switch flag is set on sent
+  frames when configured, but it is only a flag here: the simulation has no bit timing, so the faster data
+  phase itself is not modelled or measured. Not implemented: the N_As/N_Ar timers. Extended and mixed addressing were checked against
   `python-can-isotp` only; the library takes any CAN ids, so the 29-bit id layouts that mixed addressing
   normally uses (`0x18CE....`) are the caller's job, as are functional (one-to-many) requests. The simulated UDS server
   still caps a reply at 4,095 bytes. A receiver learns the sender's frame size from the first frame, so it needs no matching setting; a

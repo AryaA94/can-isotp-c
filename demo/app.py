@@ -268,7 +268,7 @@ frames, a DBC-subset parser, a SocketCAN log reader, and tests against `cantools
 - All data is synthetic or hand-written. Nothing was recorded from a real vehicle or bus.
 - Follows common embedded C practices. MISRA C compliance is not claimed.
 - ISO-TP: classic CAN and CAN FD frames (up to 64 bytes), normal, extended and mixed addressing, 11-bit or 29-bit ids, messages
-  of any length the receive buffer holds (above 4095 bytes with the 32-bit length escape). No bit-rate-switch flag, no N_As/N_Ar timers. STmin of 100-900 us is rounded up to 1 ms.
+  of any length the receive buffer holds (above 4095 bytes with the 32-bit length escape). Bit-rate-switch flag set on CAN FD frames when configured (no bit timing is simulated); no N_As/N_Ar timers. STmin of 100-900 us is rounded up to 1 ms.
 - The UDS server is a simulation answering service 0x22 only. It is not a diagnostic stack and was not
   tested against a real ECU or a commercial tool.
 """)

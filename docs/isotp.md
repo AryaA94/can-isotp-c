@@ -43,7 +43,8 @@ set, no frame is shorter than 8 bytes; without it a short frame of up to 8 bytes
 A receiver does not need to be configured with the sender's frame size: it reads it from the length of the first
 frame, and checks that every consecutive frame except the last has that same length. A link with
 `tx_dl = 8` accepts CAN FD frames from its peer, and the other way round. All frames a link transmits (flow
-control included) carry the CAN FD flag when `tx_dl` is above 8.
+control included) carry the CAN FD flag when `tx_dl` is above 8. With `cfg.brs` they also carry the bit-rate-switch flag
+(the data phase would run at the faster bit rate on a real bus).
 | FC flow control | `3S BS ST` | from the receiver | none |
 
 `S` is the flow status: 0 clear to send, 1 wait, 2 overflow. `BS` is the block size: how many consecutive
@@ -156,7 +157,9 @@ frames the two libraries produce for the same message must be byte-identical (pa
 
 ## Not implemented, not validated
 
-- For CAN FD, the bit-rate-switch (BRS) flag is not modelled: the simulation has no bit timing. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
+- For CAN FD, the bit-rate-switch (BRS) flag is only a flag: `cfg.brs` sets it on every frame a CAN FD link
+  sends (flow control included, refused on a classic link), and received frames are accepted with or without
+  it. The simulation has no bit timing, so the faster data phase is not modelled. Only ISO-TP handles CAN FD frames; the signal functions, the DBC
   parser and the log reader are classic CAN only.
 - Functional (one-to-many) addressing is not treated specially: a link talks to one peer.
 - The N_As / N_Ar timers (confirmation that a frame was really put on the bus): the simulation has no bus
