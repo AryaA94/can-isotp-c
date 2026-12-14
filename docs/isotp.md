@@ -180,6 +180,10 @@ status); the link stays usable afterwards.
 
 If a single frame or first frame arrives while a multi-frame message is being received, the old message is dropped and the new one is accepted. `isotp_on_frame()` then returns `ISOTP_ERR_UNEXP_PDU` instead of `ISOTP_OK`, so the caller can tell that a message was lost. The new message is stored either way. If the new frame is itself refused (for example an overflow), that error is returned instead. This behaviour follows the table posted in a GitHub issue on this repository, not the paid ISO text, which was not used.
 
+## Microsecond clock
+
+`isotp_poll_us()`, `isotp_on_frame_us()` and `isotp_tx_confirm_us()` take a 64-bit time in microseconds instead of milliseconds. With them an STmin of `0xF1..0xF9` is honoured exactly (100 to 900 us after the previous consecutive frame; the first frame of a block still goes out at once). The millisecond timers (N_Bs, N_Cr, N_As, N_Ar) run from the same clock, at millisecond resolution. The millisecond functions behave exactly as before. Use one time base per link. Unit tests `test_microsecond_clock_*` check every STmin value from 100 to 900 us, the 1 ms rounding of the ms functions, and the first-frame and reserved-value cases. The accuracy of the gap is only as good as the caller's clock and polling rate: the library only decides when a frame is allowed, and was not measured on hardware.
+
 ## The simulated UDS server (service 0x22)
 
 `uds_handle_request()` turns one request into one reply, `uds_ecu_service()` connects it to an ISO-TP link.
@@ -225,7 +229,7 @@ frames the two libraries produce for the same message must be byte-identical (pa
   not kept for later: there is one physical receive buffer.
 - The N_As / N_Ar timers were checked only on the simulated bus, where a confirmation can be delayed or never
   given; no real CAN controller or driver was used, and no independent implementation was compared.
-- STmin of 100 to 900 microseconds is rounded up to 1 ms, because time is in whole milliseconds.
+- With the millisecond functions (`isotp_poll`, `isotp_on_frame`, `isotp_tx_confirm`) an STmin of 100 to 900 microseconds is rounded up to 1 ms, so the gap is never shorter than the receiver asked for. The `_us` functions (see "Microsecond clock") honour it exactly.
 - Not tested on real hardware, a Linux `vcan` interface (the machine used for development has no `AF_CAN`
   support in its kernel), or a commercial diagnostic tool. The only independent reference used is the
   `python-can-isotp` library.
