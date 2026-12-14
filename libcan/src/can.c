@@ -49,7 +49,7 @@ can_status_t can_frame_validate(const can_frame_t *frame)
     if (frame == NULL) {
         return CAN_ERR_NULL_ARG;
     }
-    if (frame->fd ? !can_fd_length_valid(frame->dlc) : (frame->dlc > CAN_MAX_DLC)) {
+    if (frame->fd ? !can_fd_length_valid(frame->dlc) : (frame->dlc > CAN_MAX_DLC || frame->brs)) {
         return CAN_ERR_INVALID_FRAME;
     }
     const uint32_t max_id = frame->extended ? CAN_MAX_EXT_ID : CAN_MAX_STD_ID;

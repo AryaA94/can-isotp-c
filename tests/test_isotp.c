@@ -1476,6 +1476,54 @@ static void test_extended_addressing_filters_on_the_address_byte(void)
     }
 }
 
+/* ---------------------------------------------------------------- CAN FD bit-rate switch */
+static void test_brs_config_rule(void)
+{
+    isotp_link_t l;
+    cb.brs = true; /* tx_dl is still 8: a classic frame cannot switch bit rate */
+    TEST_ASSERT_EQUAL_INT(ISOTP_ERR_INVALID_CONFIG, isotp_init(&l, &cb, lbuf, 10));
+    cb.tx_dl = 12U;
+    OK(isotp_init(&l, &cb, lbuf, 10));
+}
+
+/* Both links CAN FD with BRS: every frame on the bus, flow control included, carries fd and brs. */
+static void test_brs_on_every_frame_both_directions(void)
+{
+    ca.tx_dl = cb.tx_dl = 64U;
+    ca.brs = cb.brs = true;
+    cb.block_size = 2U; /* several FC frames */
+    start();
+    transfer_ok(0, 1000, 1);
+    TEST_ASSERT_TRUE(sim_count(&bus, 1, PCI_FC) > 1U);
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        TEST_ASSERT_TRUE(bus.trace[i].frame.fd);
+        TEST_ASSERT_TRUE(bus.trace[i].frame.brs);
+    }
+    transfer_ok(1, 5, 2); /* a short single frame too */
+}
+
+/* Only A switches bit rate; B sends classic frames. Each side's frames follow its own setting, and the
+ * receivers accept the other's format. */
+static void test_brs_sender_with_classic_peer(void)
+{
+    ca.tx_dl = 32U;
+    ca.brs   = true;
+    start();
+    transfer_ok(0, 300, 3);
+    transfer_ok(1, 300, 4);
+    unsigned a_frames = 0;
+    for (unsigned i = 0; i < bus.n_trace; i++) {
+        const can_frame_t *f = &bus.trace[i].frame;
+        if (bus.trace[i].from == 0U) {
+            a_frames++;
+            TEST_ASSERT_TRUE(f->fd && f->brs);
+        } else {
+            TEST_ASSERT_FALSE(f->fd || f->brs);
+        }
+    }
+    TEST_ASSERT_TRUE(a_frames > 2U);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1546,5 +1594,8 @@ int main(void)
     RUN_TEST(test_addressed_transfers_all_lengths);
     RUN_TEST(test_extended_addressing_shares_one_can_id);
     RUN_TEST(test_extended_addressing_filters_on_the_address_byte);
+    RUN_TEST(test_brs_config_rule);
+    RUN_TEST(test_brs_on_every_frame_both_directions);
+    RUN_TEST(test_brs_sender_with_classic_peer);
     return UNITY_END();
 }

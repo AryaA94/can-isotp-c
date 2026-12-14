@@ -365,6 +365,24 @@ static void test_signal_functions_refuse_fd_frames(void)
     TEST_ASSERT_EQUAL_DOUBLE(17.0, v);
 }
 
+/* The bit-rate switch belongs to the CAN FD format: on a classic frame it makes the frame invalid. */
+static void test_frame_validation_bit_rate_switch(void)
+{
+    can_frame_t f = make_frame(8, 0x11);
+    f.brs         = true;
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_frame_validate(&f)); /* classic + BRS */
+    can_signal_t s = make_sig(0, 8, I, false, 1.0, 0.0);
+    double       v = 7.0;
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_signal_decode(&f, &s, &v));
+    TEST_ASSERT_EQUAL_DOUBLE(7.0, v);
+    f.fd = true;
+    TEST_ASSERT_EQUAL_INT(CAN_OK, can_frame_validate(&f)); /* FD + BRS, 8 bytes */
+    f.dlc = 64;
+    TEST_ASSERT_EQUAL_INT(CAN_OK, can_frame_validate(&f));
+    f.dlc = 9;
+    TEST_ASSERT_EQUAL_INT(CAN_ERR_INVALID_FRAME, can_frame_validate(&f)); /* BRS does not excuse a bad length */
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -386,5 +404,6 @@ int main(void)
     RUN_TEST(test_set_raw_rejects_bits_wider_than_signal);
     RUN_TEST(test_error_precedence);
     RUN_TEST(test_exhaustive_definition_space_is_safe);
+    RUN_TEST(test_frame_validation_bit_rate_switch);
     return UNITY_END();
 }

@@ -107,6 +107,7 @@ static void make_frame(const isotp_link_t *l, can_frame_t *f, const uint8_t *hdr
     f->id       = l->cfg.tx_id;
     f->extended = l->cfg.extended;
     f->fd       = l->cfg.tx_dl > CAN_MAX_DLC;
+    f->brs      = f->fd && l->cfg.brs;
     f->dlc      = dlc;
     memset(f->data, l->cfg.pad_byte, dlc);
     f->data[0] = l->cfg.tx_addr; /* overwritten by the header in normal addressing */
@@ -154,7 +155,7 @@ isotp_status_t isotp_init(isotp_link_t *link, const isotp_config_t *cfg, uint8_t
     if (cfg->tx_id > max_id || cfg->rx_id > max_id || (cfg->tx_id == cfg->rx_id && !shared_id_ok) ||
         !stmin_valid(cfg->stmin) || cfg->n_bs_ms == 0U || cfg->n_bs_ms > 0x7FFFFFFFU ||
         cfg->n_cr_ms == 0U || cfg->n_cr_ms > 0x7FFFFFFFU || rx_cap == 0U ||
-        !tx_dl_valid(cfg->tx_dl)) {
+        !tx_dl_valid(cfg->tx_dl) || (cfg->brs && cfg->tx_dl <= CAN_MAX_DLC)) {
         return ISOTP_ERR_INVALID_CONFIG;
     }
     memset(link, 0, sizeof *link);

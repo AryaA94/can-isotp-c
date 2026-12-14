@@ -40,13 +40,14 @@ typedef enum {
 /**
  * A CAN frame. `dlc` is the number of valid data bytes (not the 4-bit DLC code).
  * Classic frame (fd == false): dlc 0..8. CAN FD frame (fd == true): dlc 0..8, 12, 16, 20, 24,
- * 32, 48 or 64. Bytes of `data` past `dlc` are ignored. The signal functions below handle
+ * 32, 48 or 64. `brs` may only be set on an FD frame. Bytes of `data` past `dlc` are ignored. The signal functions below handle
  * classic frames only; they reject an FD frame with CAN_ERR_INVALID_FRAME.
  */
 typedef struct {
     uint32_t id;       /**< 11-bit or 29-bit identifier */
     bool     extended; /**< true: 29-bit identifier */
     bool     fd;       /**< true: CAN FD frame */
+    bool     brs;      /**< CAN FD bit-rate switch: data phase at the faster rate (only with fd) */
     uint8_t  dlc;      /**< number of valid data bytes, see above */
     uint8_t  data[CAN_FD_MAX_DLC];
 } can_frame_t;

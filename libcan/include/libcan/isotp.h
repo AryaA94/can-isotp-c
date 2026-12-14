@@ -7,8 +7,9 @@
  * 2^32 - 1 bytes (lengths above 4095 use the 32-bit length escape in the first frame), classic
  * CAN frames (8 bytes) and CAN FD frames of up to 64 bytes. cfg.tx_dl picks the frame size this
  * link sends (8 = classic, the default); received frames of either kind are always accepted. The
- * receive buffer the caller provides limits what can be received. Not implemented: the CAN FD
- * bit-rate-switch flag and the N_As / N_Ar bus-level confirmation timers. Written from public
+ * receive buffer the caller provides limits what can be received. cfg.brs sets the CAN FD
+ * bit-rate-switch flag on sent frames (the flag only: nothing here models bit timing). Not
+ * implemented: the N_As / N_Ar bus-level confirmation timers. Written from public
  * descriptions of the protocol, not from the (paid) standard text. Cross-checked against the
  * python-can-isotp library (scripts/crosscheck_isotp.py); not tested on real hardware or
  * against a commercial diagnostic stack.
@@ -73,6 +74,7 @@ typedef struct {
     bool     pad_enabled; /**< pad every frame to 8 bytes with pad_byte */
     uint8_t  pad_byte;    /**< also fills the padding CAN FD frames need to reach a legal length */
     uint8_t  tx_dl;       /**< frame data length this link sends: 8 (classic) or 12, 16, 20, 24, 32, 48, 64 (CAN FD) */
+    bool     brs;         /**< set the bit-rate-switch flag on every frame sent (CAN FD links only) */
     isotp_addressing_t addressing; /**< NORMAL (default), EXTENDED or MIXED */
     uint8_t  tx_addr;     /**< EXTENDED: target address we write in byte 0; MIXED: address extension */
     uint8_t  rx_addr;     /**< byte 0 a received frame must carry (EXTENDED: our own address) */
