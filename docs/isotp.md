@@ -104,14 +104,23 @@ frame that really went out with `isotp_tx_confirm()`, typically from the driver'
   STmin before the next consecutive frame, N_Cr after our flow control;
 - a single frame keeps `isotp_tx_busy()` true until it is confirmed.
 
-`python-can-isotp` has no such timers, so they are checked by the unit tests (exact timeout ticks, timers that
+N_Br and N_Cs are different: they are not timeouts but limits on how long a node may take before sending
+its next flow control frame (N_Br, receiver) or consecutive frame (N_Cs, sender), and nothing is aborted when
+they run out. This library adds no delay of its own: the flow control frame goes out on the first
+`isotp_poll()` after the first frame (or the last frame of a block) arrives, and each consecutive frame on the
+first poll its STmin allows (unit test `test_flow_control_and_consecutive_frames_are_not_delayed`). The real
+N_Br / N_Cs times are therefore set by how often the application calls `isotp_poll()`, and, with transmit
+confirmation, by how fast the driver confirms.
+
+`python-can-isotp` has no N_As/N_Ar timers, so they are checked by the unit tests (exact timeout ticks, timers that
 start at the confirmation, a frame that is never confirmed on the simulated bus) and by fuzzing. The cross-check
 only shows that switching confirmation on changes neither the frames nor the flow-control behaviour.
 
 ## The state machines
 
 The sending side and the receiving side of a link are independent, so one link can send and receive at the
-same time.
+same time (full duplex): unit test `test_full_duplex_both_nodes_send_at_once` sends 3,000 bytes each way at
+once, and once with one node starting its send while it is already receiving.
 
 Sender: `IDLE` -> `SEND_SF` (message <= 7 bytes; one frame, back to `IDLE`) or `SEND_FF` -> `WAIT_FC` ->
 `SEND_CF` (one frame per STmin) -> back to `WAIT_FC` at the end of each block -> `IDLE` after the last frame.
