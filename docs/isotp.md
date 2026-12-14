@@ -176,6 +176,10 @@ All functions return `isotp_status_t`. Protocol problems abort the affected tran
 code (wrong sequence number, timeouts, overflow, malformed frame, too many wait frames, reserved flow
 status); the link stays usable afterwards.
 
+### A new message replaces a reception in progress
+
+If a single frame or first frame arrives while a multi-frame message is being received, the old message is dropped and the new one is accepted. `isotp_on_frame()` then returns `ISOTP_ERR_UNEXP_PDU` instead of `ISOTP_OK`, so the caller can tell that a message was lost. The new message is stored either way. If the new frame is itself refused (for example an overflow), that error is returned instead. This behaviour follows the table posted in a GitHub issue on this repository, not the paid ISO text, which was not used.
+
 ## The simulated UDS server (service 0x22)
 
 `uds_handle_request()` turns one request into one reply, `uds_ecu_service()` connects it to an ISO-TP link.
