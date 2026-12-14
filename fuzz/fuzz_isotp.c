@@ -225,8 +225,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                                                       : link.cfg.rx_addr;
             }
             const can_frame_t before = f;
-            (void)isotp_on_frame(&link, &f, now);
+            const bool           was_rx = (link.rx_state == ISOTP_RX_RECEIVING);
+            const isotp_status_t rst    = isotp_on_frame(&link, &f, now);
             CHECK(memcmp(&f, &before, sizeof f) == 0); /* the frame is input only */
+            if (rst == ISOTP_ERR_UNEXP_PDU) {
+                /* only a new message can replace a reception, and the new one is then accepted */
+                CHECK(was_rx && link.rx_state != ISOTP_RX_IDLE);
+            }
             break;
         }
         case 1: { /* poll */

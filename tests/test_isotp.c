@@ -544,6 +544,41 @@ static void test_cf_with_dlc_too_short_aborts(void)
     TEST_ASSERT_EQUAL_INT(ISOTP_RX_IDLE, L.rx_state);
 }
 
+/* A new SF or FF that replaces a reception in progress is reported (N_UNEXP_PDU), and the new
+ * message is still accepted. Nothing is reported when no reception was in progress. */
+static void test_unexpected_pdu_reported_when_new_message_replaces_reception(void)
+{
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    const uint8_t ff2[8] = {0x10, 0x0F, 9, 9, 9, 9, 9, 9};
+    const uint8_t sf[3] = {0x02, 0xAA, 0xBB};
+    uint32_t      n     = 0;
+    link_init();
+    feed(3, sf, ISOTP_OK); /* idle: nothing replaced */
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    feed(8, ff, ISOTP_OK); /* idle: nothing replaced */
+    feed(8, ff2, ISOTP_ERR_UNEXP_PDU); /* FF replaces FF */
+    TEST_ASSERT_TRUE(L.fc_pending); /* the new message gets its flow control */
+    TEST_ASSERT_EQUAL_UINT32(15, L.rx_len);
+    feed(3, sf, ISOTP_ERR_UNEXP_PDU); /* SF replaces FF */
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_UINT32(2, n);
+    feed(3, sf, ISOTP_OK); /* the reception is over: reported once only */
+    OK(isotp_receive(&L, got, sizeof got, &n));
+    TEST_ASSERT_EQUAL_STRING("new message replaced a reception in progress",
+                             isotp_strerror(ISOTP_ERR_UNEXP_PDU));
+}
+
+/* The functional single frame is a separate message and does not replace a physical reception. */
+static void test_unexpected_pdu_not_reported_for_stray_frames(void)
+{
+    const uint8_t ff[8] = {0x10, 0x14, 1, 2, 3, 4, 5, 6};
+    const uint8_t cf[8] = {0x21, 1, 2, 3, 4, 5, 6, 7};
+    link_init();
+    feed(8, cf, ISOTP_OK); /* stray CF while idle */
+    feed(8, ff, ISOTP_OK);
+    feed(8, cf, ISOTP_OK); /* a CF in sequence is no replacement */
+}
+
 static void test_single_frame_interrupts_multi_frame_reception(void)
 {
     link_init();
@@ -554,7 +589,7 @@ static void test_single_frame_interrupts_multi_frame_reception(void)
     bool have = false;
     (void)poll_frame(0, &have); /* the FC for the FF goes out */
     TEST_ASSERT_TRUE(have);
-    feed(3, sf, ISOTP_OK); /* the SF replaces the multi-frame message */
+    feed(3, sf, ISOTP_ERR_UNEXP_PDU); /* the SF replaces the multi-frame message: reported, still accepted */
     feed(8, cf, ISOTP_OK); /* stray CF: ignored */
     uint32_t n = 0;
     OK(isotp_receive(&L, got, sizeof got, &n));
@@ -2083,6 +2118,8 @@ int main(void)
     RUN_TEST(test_malformed_frames_return_errors_and_change_nothing);
     RUN_TEST(test_frames_for_other_ids_are_ignored);
     RUN_TEST(test_cf_with_dlc_too_short_aborts);
+    RUN_TEST(test_unexpected_pdu_reported_when_new_message_replaces_reception);
+    RUN_TEST(test_unexpected_pdu_not_reported_for_stray_frames);
     RUN_TEST(test_single_frame_interrupts_multi_frame_reception);
     RUN_TEST(test_message_overrun_is_reported_and_old_message_kept);
     RUN_TEST(test_single_frame_larger_than_receive_buffer_is_refused);
